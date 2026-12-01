@@ -943,7 +943,19 @@ app.post("/api/sheets", async (req, res) => {
     }
   }
 
-  // Persist ALLOT_EVALUATOR and BATCH_ALLOT_EVALUATOR in local store
+  function courseCodesMatch(c1?: string | null, c2?: string | null): boolean {
+  if (!c1 || !c2) return String(c1 || "").trim().toUpperCase() === String(c2 || "").trim().toUpperCase();
+  const str1 = String(c1).trim().toUpperCase();
+  const str2 = String(c2).trim().toUpperCase();
+  if (str1 === str2) return true;
+  const clean1 = str1.replace(/[^A-Z0-9]/g, '');
+  const clean2 = str2.replace(/[^A-Z0-9]/g, '');
+  const norm1 = clean1.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+  const norm2 = clean2.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+  return norm1 === norm2 || clean1 === clean2;
+}
+
+// Persist ALLOT_EVALUATOR and BATCH_ALLOT_EVALUATOR in local store
   if (action === "ALLOT_EVALUATOR" || action === "BATCH_ALLOT_EVALUATOR") {
     try {
       const payload = req.body.payload || req.body;
@@ -969,15 +981,14 @@ app.post("/api/sheets", async (req, res) => {
       store.courseLedger = (store.courseLedger || []).map((row: any) => {
         const rowSubId = String(row.Sub_ID || row.subId || "").trim().toUpperCase();
         const rowEnr = String(row.Enrollment_No || row.enrollmentNo || "").replace(/^'/, '').trim();
-        const rowCourse = String(row.Course_Code || row.courseCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+        const rowCourse = String(row.Course_Code || row.courseCode || "").trim();
 
         const match = itemsToProcess.find((item: any) => {
           const tSubId = String(item.subId || item.assignmentId || "").trim().toUpperCase();
           if (tSubId && (rowSubId === tSubId || rowSubId.includes(tSubId) || tSubId.includes(rowSubId))) return true;
           const tEnr = String(item.enrollmentNo || "").replace(/^'/, '').trim();
-          const tCourse = String(item.courseCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase().replace(/([A-Z]+)0*(\d+)/, '$1$2');
-          const rowNormCourse = rowCourse.replace(/([A-Z]+)0*(\d+)/, '$1$2');
-          if (tEnr && tCourse && rowEnr === tEnr && rowNormCourse === tCourse) return true;
+          const tCourse = String(item.courseCode || "").trim();
+          if (tEnr && tCourse && rowEnr === tEnr && courseCodesMatch(rowCourse, tCourse)) return true;
           return false;
         });
 
@@ -1012,7 +1023,7 @@ app.post("/api/sheets", async (req, res) => {
       const store = loadStore();
       const tSubId = String(payload.subId || payload.assignmentId || "").trim().toUpperCase();
       const tEnr = String(payload.enrollmentNo || "").replace(/^'/, '').trim();
-      const tCourse = String(payload.courseCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      const tCourse = String(payload.courseCode || "").trim();
       const marksVal = payload.marks !== undefined && payload.marks !== null ? payload.marks : "";
       const gradeVal = payload.grade || "";
       const isLocked = Boolean(payload.isLocked);
@@ -1020,10 +1031,10 @@ app.post("/api/sheets", async (req, res) => {
       store.courseLedger = (store.courseLedger || []).map((row: any) => {
         const rowSubId = String(row.Sub_ID || row.subId || "").trim().toUpperCase();
         const rowEnr = String(row.Enrollment_No || row.enrollmentNo || "").replace(/^'/, '').trim();
-        const rowCourse = String(row.Course_Code || row.courseCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+        const rowCourse = String(row.Course_Code || row.courseCode || "").trim();
 
         const isMatch = (tSubId && (rowSubId === tSubId || rowSubId.includes(tSubId) || tSubId.includes(rowSubId))) ||
-                        (tEnr && tCourse && rowEnr === tEnr && rowCourse === tCourse);
+                        (tEnr && tCourse && rowEnr === tEnr && courseCodesMatch(rowCourse, tCourse));
 
         if (isMatch) {
           return {

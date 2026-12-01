@@ -1196,8 +1196,7 @@ export function normalizeCanonicalCourseKey(courseCode: string): string {
   if (pIdx !== -1) s = s.substring(0, pIdx);
   const bIdx = s.indexOf('[');
   if (bIdx !== -1) s = s.substring(0, bIdx);
-  s = s.replace(/[^A-Z0-9]/g, '');
-  return s.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+  return s.trim();
 }
 
 /**

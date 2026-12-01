@@ -485,3 +485,19 @@ export function getAssignmentSubmissionEligibility(
   };
 }
 
+/**
+ * Robustly compares two IGNOU course codes (e.g. "IBO-1", "IBO1", "IBO-01", "IBO001") for equivalence
+ */
+export function areCourseCodesEqual(c1?: string | null, c2?: string | null): boolean {
+  if (!c1 || !c2) return String(c1 || '').trim().toUpperCase() === String(c2 || '').trim().toUpperCase();
+  const str1 = String(c1).trim().toUpperCase();
+  const str2 = String(c2).trim().toUpperCase();
+  if (str1 === str2) return true;
+  const clean1 = str1.replace(/[^A-Z0-9]/g, '');
+  const clean2 = str2.replace(/[^A-Z0-9]/g, '');
+  const norm1 = clean1.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+  const norm2 = clean2.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+  return norm1 === norm2 || clean1 === clean2;
+}
+
+
