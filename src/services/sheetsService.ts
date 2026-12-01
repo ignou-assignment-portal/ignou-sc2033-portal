@@ -143,65 +143,108 @@ export interface ApiResponse<T = any> {
   queued?: boolean;
 }
 
+export interface ScriptPostResult {
+  ok: boolean;
+  data?: any;
+  via?: 'proxy' | 'direct' | 'queued';
+}
+
 /**
- * Sends a POST request to Google Apps Script.
- * Uses /api/sheets proxy first (which reliably handles redirects & CORS in full-stack dev/prod),
- * falling back to direct POST to Google Apps Script.
- * If network is offline or request fails and queueOnFailure is true, automatically saves to IndexedDB.
+ * Sends a POST request to Google Apps Script and returns the parsed response when available.
+ * Uses /api/sheets proxy first (passing the user's configured custom scriptUrl).
+ * IMPORTANT: Never fires a duplicate direct no-cors fallback if /api/sheets already received
+ * and forwarded the request (e.g. slow Apps Script execution / timeout), preventing duplicate rows!
  */
-export async function sendScriptPost(
+export async function sendScriptPostWithResponse(
   payload: any,
   options?: { queueOnFailure?: boolean; summary?: string; type?: SyncQueueItem['type'] }
-): Promise<boolean> {
+): Promise<ScriptPostResult> {
   const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+  const resolvedScriptUrl = payload?.scriptUrl || getCustomScriptUrl();
+  const enrichedPayload =
+    payload && typeof payload === 'object'
+      ? { ...payload, scriptUrl: resolvedScriptUrl }
+      : payload;
 
   if (!isOnline && options?.queueOnFailure && options?.type) {
     console.info(`[Offline] Enqueuing ${options.type} into persistent offline sync queue`);
     try {
       await enqueueSyncMutation({
         type: options.type,
-        payload,
+        payload: enrichedPayload,
         summary: options.summary || `${options.type} queued while offline`,
       });
     } catch (e) {
       console.warn('[enqueueSyncMutation error]:', e);
     }
-    return false;
+    return { ok: false, via: 'queued' };
   }
 
   let sent = false;
+  let responseData: any = null;
+  let shouldFallbackDirect = false;
 
-  // 1. Try server proxy first to follow Google Apps Script 302 redirects and ensure data is committed
+  // 1. Try server proxy first to follow Google Apps Script 302 redirects and read JSON response
   try {
     const proxyRes = await fetch("/api/sheets", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
+      body: JSON.stringify(enrichedPayload),
+      signal: AbortSignal.timeout(60000),
     });
     if (proxyRes.ok) {
-      const result = await proxyRes.json();
-      if (result && (result.status === 'success' || result.saved || result.message || result.updatedCount !== undefined)) {
-        sent = true;
+      try {
+        responseData = await proxyRes.json();
+      } catch {
+        responseData = { status: 'success', saved: true };
       }
+      if (
+        responseData &&
+        (responseData.status === 'success' ||
+          responseData.saved ||
+          responseData.message ||
+          responseData.updatedCount !== undefined)
+      ) {
+        sent = true;
+        return { ok: true, data: responseData, via: 'proxy' };
+      }
+    } else if (proxyRes.status === 404 || proxyRes.status === 405) {
+      // Static deployment without /api/sheets proxy — safe to call Apps Script directly once
+      shouldFallbackDirect = true;
+    } else {
+      // Proxy returned 5xx (e.g., 504 gateway timeout after forwarding to Apps Script).
+      // Do NOT fire a blind second POST, as Apps Script may already be committing the first one.
+      console.warn(`[Google Sheets proxy returned HTTP ${proxyRes.status}] Skipping blind direct fallback to prevent duplicate rows.`);
     }
-  } catch (proxyErr) {
-    console.warn("[Google Sheets proxy error, falling back to direct POST]:", proxyErr);
+  } catch (proxyErr: any) {
+    const isTimeout =
+      proxyErr?.name === 'TimeoutError' ||
+      proxyErr?.name === 'AbortError' ||
+      String(proxyErr?.message || '').toLowerCase().includes('timeout');
+    if (isTimeout) {
+      // Do NOT re-send via no-cors on timeout — Google Apps Script may have already received and executed the request!
+      console.warn("[Google Sheets proxy timeout] Skipping blind direct fallback to prevent duplicate rows:", proxyErr);
+    } else {
+      // Network unreachable to local proxy (e.g. static preview without Express) — safe to try direct once
+      console.warn("[Google Sheets proxy unreachable, falling back to direct POST]:", proxyErr);
+      shouldFallbackDirect = true;
+    }
   }
 
-  // 2. Direct fallback to Google Apps Script
-  if (!sent) {
+  // 2. Direct fallback to configured Google Apps Script URL (ONLY when /api/sheets proxy does not exist)
+  if (!sent && shouldFallbackDirect) {
     try {
-      await fetch(SCRIPT_URL, {
+      await fetch(getFullAppsScriptUrl(resolvedScriptUrl), {
         method: "POST",
         mode: "no-cors",
         headers: {
           "Content-Type": "text/plain;charset=utf-8",
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(enrichedPayload),
         signal: AbortSignal.timeout(45000),
       });
       sent = true;
+      return { ok: true, via: 'direct' };
     } catch (err) {
       console.error("[Google Sheets direct POST error]:", err);
     }
@@ -212,7 +255,7 @@ export async function sendScriptPost(
     try {
       await enqueueSyncMutation({
         type: options.type,
-        payload,
+        payload: enrichedPayload,
         summary: options.summary || `${options.type} queued after network failure`,
       });
     } catch (qErr) {
@@ -220,7 +263,15 @@ export async function sendScriptPost(
     }
   }
 
-  return sent;
+  return { ok: sent, data: responseData };
+}
+
+export async function sendScriptPost(
+  payload: any,
+  options?: { queueOnFailure?: boolean; summary?: string; type?: SyncQueueItem['type'] }
+): Promise<boolean> {
+  const result = await sendScriptPostWithResponse(payload, options);
+  return result.ok;
 }
 
 /**
@@ -1135,6 +1186,21 @@ export interface AllotEvaluatorPayload {
 }
 
 /**
+ * Canonical course code key normalizer (strips tags, punctuation, and leading zeros in trailing digits)
+ * e.g. "MPS-001", "MPS-01", "MPS-1", "MPS01", "MPS001" -> "MPS1"
+ */
+export function normalizeCanonicalCourseKey(courseCode: string): string {
+  if (!courseCode) return '';
+  let s = String(courseCode).toUpperCase().trim();
+  const pIdx = s.indexOf('(');
+  if (pIdx !== -1) s = s.substring(0, pIdx);
+  const bIdx = s.indexOf('[');
+  if (bIdx !== -1) s = s.substring(0, bIdx);
+  s = s.replace(/[^A-Z0-9]/g, '');
+  return s.replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+}
+
+/**
  * Canonical course code variant helper (e.g., MPS-1, MPS-001, MPS1, MPS001)
  */
 export function getCanonicalCourseVariants(courseCode: string): string[] {
@@ -1192,25 +1258,23 @@ export async function postAllotEvaluator(
   const cleanEnr = (evaluator.enrollmentNo || '').toString().replace(/^'/, '').trim();
   const cleanCourse = (evaluator.courseCode || '').toString().trim().toUpperCase();
   const canonicalKey = normalizeAssignmentKey(cleanSubId, cleanEnr, cleanCourse, evaluator.session);
-  const courseVars = getCanonicalCourseVariants(cleanCourse);
-  const subIdVars = getCanonicalSubIdVariants(cleanSubId, cleanEnr, cleanCourse, evaluator.session);
-  const allSubIds = Array.from(new Set([cleanSubId, canonicalKey, ...subIdVars].filter(Boolean)));
+  const resolvedSubId = cleanSubId || canonicalKey;
 
   const statusHistory = (evaluator as any)?.statusHistory;
+  // IMPORTANT: Send ONLY a single target record (never an array of synthetic subIds variants),
+  // because Apps Script iterates over payload.subIds and appends fallback rows for unmatched variants.
   const payload: any = {
-    subId: cleanSubId,
-    assignmentId: canonicalKey || cleanSubId,
-    subIds: allSubIds,
+    subId: resolvedSubId,
+    assignmentId: resolvedSubId,
     enrollmentNo: cleanEnr,
     courseCode: cleanCourse,
-    courseVariants: courseVars,
     session: evaluator.session || '',
     evaluator: allottedEvaluatorVal,
     evaluatorId: evaluator.id || '',
     evaluatorName: evaluator.name || allottedEvaluatorVal,
     evaluatorCode: evaluator.evaluatorCode || '',
     Allotted_Evaluator: allottedEvaluatorVal,
-    status: 'Allotted',
+    status: allottedEvaluatorVal && allottedEvaluatorVal !== 'Unallotted' ? 'Allotted' : 'Pending Allotment',
   };
 
   if (statusHistory) {
@@ -1219,8 +1283,7 @@ export async function postAllotEvaluator(
 
   try {
     console.log(`[EvaluatorSync:API] Dispatching ALLOT_EVALUATOR to Sheets:`, {
-      subId: cleanSubId,
-      allSubIds,
+      subId: resolvedSubId,
       enrollmentNo: cleanEnr,
       courseCode: cleanCourse,
       evaluator: allottedEvaluatorVal,
@@ -1231,7 +1294,7 @@ export async function postAllotEvaluator(
       {
         queueOnFailure: true,
         type: 'ALLOT_EVALUATOR',
-        summary: `Allot evaluator to ${cleanCourse} (${cleanEnr || cleanSubId})`,
+        summary: `Allot evaluator to ${cleanCourse} (${cleanEnr || resolvedSubId})`,
       }
     );
   } catch (err) {
@@ -1250,88 +1313,104 @@ export async function postBatchAllotEvaluator(
     subId: string;
     assignmentId?: string;
     enrollmentNo?: string;
+    candidateName?: string;
+    contact?: string;
+    email?: string;
+    programmeCode?: string;
     courseCode?: string;
+    componentType?: string;
     session?: string;
     evaluatorId?: string | null;
     evaluatorName?: string | null;
     evaluatorCode?: string | null;
     Allotted_Evaluator?: string | null;
+    evaluator?: string | null;
+    marks?: number | string | null;
+    grade?: string;
+    status?: string;
+    isLocked?: boolean;
+    submissionDate?: string;
+    submissionMode?: string;
+    allowInsert?: boolean;
   }>
 ): Promise<ApiResponse> {
   const preparedAssignments: any[] = [];
   const processedKeys = new Set<string>();
 
   allotments.forEach((a) => {
-    const evalName =
+    const rawEval =
       a.Allotted_Evaluator ||
-      (a.evaluatorName && a.evaluatorCode ? `${a.evaluatorName} (${a.evaluatorCode})` : a.evaluatorName || '');
+      a.evaluator ||
+      (a.evaluatorName && a.evaluatorCode && !String(a.evaluatorName).includes(String(a.evaluatorCode))
+        ? `${a.evaluatorName} (${a.evaluatorCode})`
+        : a.evaluatorName || '');
+    const evalName = String(rawEval || '').trim() || 'Unallotted';
     const cleanSubId = (a.subId || '').toString().trim();
     const cleanEnr = (a.enrollmentNo || '').toString().replace(/^'/, '').trim();
     const cleanCourse = (a.courseCode || '').toString().trim().toUpperCase();
-    const canonicalKey = normalizeAssignmentKey(cleanSubId, cleanEnr, cleanCourse, a.session);
-    const courseVars = getCanonicalCourseVariants(cleanCourse);
-    const subIdVars = getCanonicalSubIdVariants(cleanSubId, cleanEnr, cleanCourse, a.session);
+    const canonicalCourse = normalizeCanonicalCourseKey(cleanCourse);
+    const normSess = String(a.session || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const compTag = String(a.componentType || '').toLowerCase().includes('prac') ? 'PRAC' : 'ASGN';
 
-    // Primary entry
-    const primaryKey = `${cleanSubId}_${cleanEnr}_${cleanCourse}`;
-    if (!processedKeys.has(primaryKey)) {
-      processedKeys.add(primaryKey);
-      preparedAssignments.push({
-        subId: cleanSubId,
-        assignmentId: canonicalKey || cleanSubId,
-        enrollmentNo: cleanEnr,
-        courseCode: cleanCourse,
-        session: a.session || '',
-        evaluator: evalName,
-        evaluatorId: a.evaluatorId || '',
-        evaluatorName: a.evaluatorName || evalName,
-        evaluatorCode: a.evaluatorCode || '',
-        Allotted_Evaluator: evalName,
-        status: 'Allotted',
-      });
+    // Deduplicate strictly by canonical (Enrollment, CanonicalCourse, Session, Component)
+    // NEVER fan out synthetic variants into assignments[], as unmatched variants cause duplicate appendRow entries!
+    const dedupeKey = cleanEnr && canonicalCourse
+      ? `${cleanEnr}_${canonicalCourse}_${normSess || 'ANY'}_${compTag}`
+      : (cleanSubId || `${cleanEnr}_${cleanCourse}`);
+
+    if (!dedupeKey || processedKeys.has(dedupeKey)) {
+      return;
     }
+    processedKeys.add(dedupeKey);
 
-    // Add alternate zero-padded / unpadded variants so Apps Script matches legacy rows
-    courseVars.forEach((cv) => {
-      const altKey = `${cleanEnr}_${cv}`;
-      if (!processedKeys.has(altKey)) {
-        processedKeys.add(altKey);
-        const altSubId = cleanEnr ? `SUB_${cleanEnr}_${cv}_${(a.session || 'July 2026').replace(/\s+/g, '')}` : cleanSubId;
-        preparedAssignments.push({
-          subId: altSubId,
-          assignmentId: altSubId,
-          enrollmentNo: cleanEnr,
-          courseCode: cv,
-          session: a.session || '',
-          evaluator: evalName,
-          evaluatorId: a.evaluatorId || '',
-          evaluatorName: a.evaluatorName || evalName,
-          evaluatorCode: a.evaluatorCode || '',
-          Allotted_Evaluator: evalName,
-          status: 'Allotted',
-        });
-      }
-    });
+    const canonicalKey = normalizeAssignmentKey(cleanSubId, cleanEnr, cleanCourse, a.session);
+    const resolvedSubId = cleanSubId || canonicalKey;
+    const isUnallotted = !evalName || evalName.toLowerCase() === 'unallotted';
+    const resolvedStatus =
+      a.status ||
+      (a.isLocked
+        ? 'Marks Locked'
+        : a.marks !== null && a.marks !== undefined && a.marks !== ''
+        ? 'Evaluated'
+        : isUnallotted
+        ? 'Pending Allotment'
+        : 'Allotted');
 
-    subIdVars.forEach((sv) => {
-      if (!processedKeys.has(sv)) {
-        processedKeys.add(sv);
-        preparedAssignments.push({
-          subId: sv,
-          assignmentId: sv,
-          enrollmentNo: cleanEnr,
-          courseCode: cleanCourse,
-          session: a.session || '',
-          evaluator: evalName,
-          evaluatorId: a.evaluatorId || '',
-          evaluatorName: a.evaluatorName || evalName,
-          evaluatorCode: a.evaluatorCode || '',
-          Allotted_Evaluator: evalName,
-          status: 'Allotted',
-        });
-      }
+    preparedAssignments.push({
+      subId: resolvedSubId,
+      assignmentId: resolvedSubId,
+      enrollmentNo: cleanEnr,
+      candidateName: a.candidateName || '',
+      contact: a.contact || '',
+      email: a.email || '',
+      programmeCode: a.programmeCode || '',
+      courseCode: cleanCourse,
+      componentType: a.componentType || 'Assignment',
+      session: a.session || '',
+      evaluator: evalName,
+      evaluatorId: a.evaluatorId || '',
+      evaluatorName: a.evaluatorName || (isUnallotted ? '' : evalName),
+      evaluatorCode: a.evaluatorCode || '',
+      Allotted_Evaluator: evalName,
+      marks: a.marks !== undefined && a.marks !== null ? a.marks : '',
+      grade: a.grade || '',
+      status: resolvedStatus,
+      isLocked: Boolean(a.isLocked),
+      submissionDate: a.submissionDate || '',
+      submissionMode: a.submissionMode || 'In-Person (Desk)',
+      // Strict opt-in for inserting new rows: prevents accidental ghost duplicates on updates/resyncs
+      allowInsert: a.allowInsert === true,
     });
   });
+
+  if (preparedAssignments.length === 0) {
+    return {
+      status: 'success',
+      action: 'BATCH_ALLOT_EVALUATOR',
+      data: { updatedCount: 0, insertedCount: 0 },
+      message: 'No unique records to sync.',
+    };
+  }
 
   const allSubIds = Array.from(new Set(preparedAssignments.map((p) => p.subId).filter(Boolean)));
   const payload = {
@@ -1346,29 +1425,30 @@ export async function postBatchAllotEvaluator(
     },
   };
 
-  try {
-    console.log(`[EvaluatorSync:API] Dispatching BATCH_ALLOT_EVALUATOR (${allotments.length} original, ${preparedAssignments.length} canonical variants) to Sheets`);
-    await sendScriptPost(
-      {
-        action: "BATCH_ALLOT_EVALUATOR",
-        assignments: preparedAssignments,
-        subIds: allSubIds,
-        payload,
-      },
-      {
-        queueOnFailure: true,
-        type: 'BATCH_ALLOT_EVALUATOR',
-        summary: `Batch allot ${allotments.length} scripts to evaluators`,
-      }
-    );
-  } catch (err) {
-    console.warn("[postBatchAllotEvaluator error]:", err);
+  console.log(`[EvaluatorSync:API] Dispatching deduplicated BATCH_ALLOT_EVALUATOR (${preparedAssignments.length} unique records) to Sheets`);
+  const postRes = await sendScriptPostWithResponse(
+    {
+      action: "BATCH_ALLOT_EVALUATOR",
+      assignments: preparedAssignments,
+      subIds: allSubIds,
+      payload,
+    },
+    {
+      queueOnFailure: true,
+      type: 'BATCH_ALLOT_EVALUATOR',
+      summary: `Batch sync ${preparedAssignments.length} unique scripts to Google Sheets`,
+    }
+  );
+
+  if (!postRes.ok) {
+    throw new Error('Google Sheets batch sync request did not complete within the timeout window.');
   }
 
   return {
     status: 'success',
     action: 'BATCH_ALLOT_EVALUATOR',
-    message: `Batch synced ${allotments.length} evaluator allotments (${preparedAssignments.length} variants) to Google Sheets`,
+    data: postRes.data || undefined,
+    message: `Batch synced ${preparedAssignments.length} unique records to Google Sheets (0 duplicate variants).`,
   };
 }
 
@@ -2045,6 +2125,15 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
+  var lockAcquired = false;
+  try {
+    lockAcquired = lock.tryLock(25000);
+  } catch (lockErr) {
+    lockAcquired = false;
+  }
+
+  try {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var body = {};
   try {
@@ -2176,20 +2265,58 @@ function doPost(e) {
     }
     var coursesStr = cleanCourses.join(", ");
 
-    intakeSheet.appendRow([
-      timestamp, session, "'" + enrollment, candidate, contact, prog, coursesStr, official
-    ]);
+    var intakeExistingData = intakeSheet.getDataRange().getValues();
+    var intakeAlreadyExists = false;
+    var sortedCoursesKey = cleanCourses.slice().sort().join(",");
+    for (var ir = 1; ir < intakeExistingData.length; ir++) {
+      var exEnr = String(intakeExistingData[ir][2] || "").replace(/^'/, "").trim();
+      var exSess = String(intakeExistingData[ir][1] || "").trim().toLowerCase();
+      var exCourses = String(intakeExistingData[ir][6] || "").split(",").map(function(x) {
+        return String(x || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      }).filter(Boolean).sort().join(",");
+      if (exEnr === enrollment && exSess === session.toLowerCase() && exCourses === sortedCoursesKey) {
+        intakeAlreadyExists = true;
+        break;
+      }
+    }
+    if (!intakeAlreadyExists) {
+      intakeSheet.appendRow([
+        timestamp, session, "'" + enrollment, candidate, contact, prog, coursesStr, official
+      ]);
+    }
 
-    // Unpack courses into Course_Ledger using dynamic header mapping
+    // Unpack courses into Course_Ledger using dynamic header mapping (strict canonical dedupe)
     var ledgerSheet = getOrCreateStyledSheet(ss, "Course_Ledger", [
       "Sub_ID", "Session", "Enrollment_No", "Candidate_Name", "Contact_No", "Email_ID",
       "Programme_Code", "Course_Code", "Component_Type", "Allotted_Evaluator", "Evaluator_Code", "Marks", "Grade", "Status", "Is_Locked", "Submission_Date", "Submission_Mode"
     ], "#78350f", "#ffffff");
 
     var ledgerMap = getHeaderMap(ledgerSheet);
+    var existingLedgerRows = ledgerSheet.getDataRange().getValues();
+    var lEnrCol = ledgerMap["enrollmentno"] || ledgerMap["enrollment"] || ledgerMap["enr"] || 3;
+    var lCourseCol = ledgerMap["coursecode"] || ledgerMap["course"] || 8;
+    var canonicalCourseFn = function(v) {
+      var s = String(v || "").toUpperCase();
+      var pIdx = s.indexOf("(");
+      if (pIdx !== -1) s = s.substring(0, pIdx);
+      var bIdx = s.indexOf("[");
+      if (bIdx !== -1) s = s.substring(0, bIdx);
+      return s.replace(/[^A-Za-z0-9]/g, "").replace(/^([A-Z]+)0*(\d+)$/, "$1$2");
+    };
+    var existingLedgerSet = {};
+    for (var el = 1; el < existingLedgerRows.length; el++) {
+      var eEnr = String(existingLedgerRows[el][lEnrCol - 1] || "").replace(/^'/, "").trim();
+      var eCourse = canonicalCourseFn(existingLedgerRows[el][lCourseCol - 1]);
+      if (eEnr && eCourse) existingLedgerSet[eEnr + "_" + eCourse] = true;
+    }
 
     for (var k = 0; k < cleanCourses.length; k++) {
       var cCode = cleanCourses[k];
+      var dedupeKey = enrollment + "_" + canonicalCourseFn(cCode);
+      if (existingLedgerSet[dedupeKey]) {
+        continue;
+      }
+      existingLedgerSet[dedupeKey] = true;
       var subId = "SUB_" + enrollment + "_" + cCode + "_" + session.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
       var cUpper = cCode.toUpperCase();
       var isPrac = cUpper.indexOf("LAB") !== -1 || cUpper.indexOf("PRAC") !== -1 || cUpper.indexOf("PROJECT") !== -1 || cUpper.indexOf("VIVA") !== -1 || cUpper.charAt(cUpper.length - 1) === 'P' || ((prog === 'MCA' || prog === 'BCA' || prog === 'BLIS' || prog === 'MLIS') && (cUpper.indexOf("L") !== -1 || cUpper.indexOf("P") !== -1));
@@ -2228,14 +2355,17 @@ function doPost(e) {
     })).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 4. Update Marks / Allot Evaluator / Batch Allot Evaluator
+  // 4. Update Marks / Allot Evaluator / Batch Upsert (Canonical Zero-Duplicate Engine with Fast Bulk Writes)
   if (action === "UPDATE_MARKS" || action === "ALLOT_EVALUATOR" || action === "BATCH_ALLOT_EVALUATOR") {
     var ledgerSheet = findSheetByAliases(ss, ["Course_Ledger", "courseLedger", "2_Course_Evaluation_Master"]);
     var updatedCount = 0;
+    var insertedCount = 0;
+    var skippedCount = 0;
     if (ledgerSheet) {
       var data = ledgerSheet.getDataRange().getValues();
-      if (data.length > 1) {
+      if (data.length > 0) {
         var colMap = getHeaderMap(ledgerSheet);
+        var numCols = Math.max(data[0].length, ledgerSheet.getLastColumn());
 
         var subIdCol = colMap["subid"] || colMap["assignmentid"] || 1;
         var sessCol = colMap["session"] || 2;
@@ -2252,83 +2382,141 @@ function doPost(e) {
         var gradeCol = colMap["grade"] || (compCol > 0 ? 13 : 11);
         var statusCol = colMap["status"] || (compCol > 0 ? 14 : 12);
         var lockCol = colMap["islocked"] || colMap["locked"] || (compCol > 0 ? 15 : 0);
+        var dateCol = colMap["submissiondate"] || colMap["date"] || (compCol > 0 ? 16 : 0);
+        var modeCol = colMap["submissionmode"] || colMap["mode"] || (compCol > 0 ? 17 : 0);
+
+        var cleanEnr = function(v) {
+          return String(v || "").replace(/^'/, "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+        };
+        var cleanCourse = function(v) {
+          var s = String(v || "").toUpperCase();
+          var pIdx = s.indexOf("(");
+          if (pIdx !== -1) s = s.substring(0, pIdx);
+          var bIdx = s.indexOf("[");
+          if (bIdx !== -1) s = s.substring(0, bIdx);
+          return s.replace(/[^A-Za-z0-9]/g, "").replace(/^([A-Z]+)0*(\d+)$/, "$1$2");
+        };
+        var cleanComp = function(compVal, courseVal) {
+          var s = (String(compVal || "") + " " + String(courseVal || "")).toLowerCase();
+          return s.indexOf("prac") !== -1 ? "PRAC" : "ASGN";
+        };
+        var cleanSess = function(v) {
+          return String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        };
 
         var itemsToProcess = [];
         if (action === "BATCH_ALLOT_EVALUATOR" && Array.isArray(payload.assignments)) {
           itemsToProcess = payload.assignments;
-        } else if (Array.isArray(payload.subIds) && payload.subIds.length > 1) {
-          for (var s = 0; s < payload.subIds.length; s++) {
-            itemsToProcess.push({
-              subId: payload.subIds[s],
-              evaluator: payload.evaluator || payload.Allotted_Evaluator || "",
-              evaluatorCode: payload.evaluatorCode || "",
-              enrollmentNo: payload.enrollmentNo || "",
-              courseCode: payload.courseCode || "",
-              session: payload.session || "",
-              candidateName: payload.candidateName || "",
-              status: "Allotted"
-            });
-          }
         } else {
           itemsToProcess.push(payload);
         }
+
+        var modifiedRowMap = {};
+        var rowsToAppend = [];
 
         for (var p = 0; p < itemsToProcess.length; p++) {
           var item = itemsToProcess[p];
           var targetSubId = String(item.subId || item.assignmentId || "").trim();
           var normTargetSubId = targetSubId.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
           var targetEnr = String(item.enrollmentNo || "").replace(/^'/, '').trim();
-          var targetCourse = String(item.courseCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+          var normTargetEnr = cleanEnr(targetEnr);
+          var targetCourseRaw = String(item.courseCode || "").trim().toUpperCase();
+          var targetCourseCanon = cleanCourse(targetCourseRaw);
+          var targetComp = cleanComp(item.componentType, targetCourseRaw);
+          var targetSess = cleanSess(item.session);
           var evalVal = item.evaluator || item.Allotted_Evaluator || item.evaluatorName || "";
           var evalCodeVal = item.evaluatorCode || "";
 
-          var cleanEnr = function(v) {
-            return String(v || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-          };
-          var cleanCourse = function(v) {
-            var s = String(v || "").toUpperCase();
-            var pIdx = s.indexOf("(");
-            if (pIdx !== -1) s = s.substring(0, pIdx);
-            var bIdx = s.indexOf("[");
-            if (bIdx !== -1) s = s.substring(0, bIdx);
-            return s.replace(/[^A-Za-z0-9]/g, "");
-          };
+          var matchedRowIdx = -1;
+          var bestMatchScore = -1;
 
-          var matched = false;
           for (var i = 1; i < data.length; i++) {
             var rowSubId = String(data[i][subIdCol - 1] || "").trim();
             var normRowSubId = rowSubId.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-            var rowEnr = String(data[i][enrCol - 1] || "").replace(/^'/, '').trim();
-            var rowCourse = String(data[i][courseCol - 1] || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+            var rowEnr = cleanEnr(data[i][enrCol - 1]);
+            var rowCourseRaw = String(data[i][courseCol - 1] || "");
+            var rowCourseCanon = cleanCourse(rowCourseRaw);
+            var rowComp = cleanComp(compCol > 0 ? data[i][compCol - 1] : "", rowCourseRaw);
+            var rowSess = sessCol > 0 ? cleanSess(data[i][sessCol - 1]) : "";
 
-            var isSubIdMatch = normTargetSubId && (
-              normRowSubId === normTargetSubId ||
-              normRowSubId.indexOf(normTargetSubId) !== -1 ||
-              normTargetSubId.indexOf(normRowSubId) !== -1
-            );
-            var isEnrCourseMatch = targetEnr && targetCourse && cleanEnr(rowEnr) === cleanEnr(targetEnr) && cleanCourse(rowCourse) === cleanCourse(targetCourse);
+            var isExactSubId = normTargetSubId && normRowSubId === normTargetSubId;
+            var isEnrCourseMatch = normTargetEnr && targetCourseCanon && rowEnr === normTargetEnr && rowCourseCanon === targetCourseCanon;
+            var isCompCompatible = (rowComp === targetComp);
+            var isSessCompatible = (!targetSess || !rowSess || rowSess === targetSess);
 
-            if (isSubIdMatch || isEnrCourseMatch) {
-              matched = true;
-              if (action === "UPDATE_MARKS") {
-                if (marksCol > 0) ledgerSheet.getRange(i + 1, marksCol).setValue(item.marks !== undefined && item.marks !== null && item.marks !== "" ? item.marks : "");
-                if (gradeCol > 0) ledgerSheet.getRange(i + 1, gradeCol).setValue(item.grade || "");
-                if (statusCol > 0) ledgerSheet.getRange(i + 1, statusCol).setValue(item.isLocked ? "Marks Locked" : "Evaluated");
-                if (lockCol > 0) ledgerSheet.getRange(i + 1, lockCol).setValue(item.isLocked ? "YES" : "NO");
-              } else {
-                var allotDisplay = evalVal || (evalCodeVal ? ("Evaluator (" + evalCodeVal + ")") : "Unallotted");
-                if (evalCol > 0) ledgerSheet.getRange(i + 1, evalCol).setValue(allotDisplay);
-                if (evalCodeCol > 0 && evalCodeVal) ledgerSheet.getRange(i + 1, evalCodeCol).setValue(evalCodeVal);
-                if (statusCol > 0) ledgerSheet.getRange(i + 1, statusCol).setValue(evalVal && evalVal !== "Unallotted" ? "Allotted" : "Pending Allotment");
+            if (isExactSubId || (isEnrCourseMatch && isCompCompatible && isSessCompatible)) {
+              // Prefer exact Sub_ID + matching component/session + populated Candidate_Name
+              var rowName = nameCol > 0 ? String(data[i][nameCol - 1] || "").trim() : "";
+              var score = (isExactSubId ? 30 : 10) + (isCompCompatible ? 15 : 0) + (isSessCompatible ? 10 : 0) + (rowName ? 50 : 0);
+              if (score > bestMatchScore) {
+                bestMatchScore = score;
+                matchedRowIdx = i;
               }
-              updatedCount++;
-              break;
             }
           }
 
-          // Auto-insert fallback: If script row is not in Course_Ledger, dynamically append it matching exact headers
-          if (!matched && (targetEnr || normTargetSubId)) {
-            var finalSubId = targetSubId || ("SUB_" + targetEnr + "_" + targetCourse + "_" + (item.session || "JUL2026").replace(/[^A-Za-z0-9]/g, "").toUpperCase());
+          if (matchedRowIdx !== -1) {
+            var targetRow = data[matchedRowIdx];
+            while (targetRow.length < numCols) targetRow.push("");
+            var rowChanged = false;
+            var setIfChanged = function(colIdx, nextVal) {
+              if (colIdx > 0 && colIdx <= targetRow.length) {
+                var prevStr = String(targetRow[colIdx - 1] === undefined || targetRow[colIdx - 1] === null ? "" : targetRow[colIdx - 1]).trim();
+                var nextStr = String(nextVal === undefined || nextVal === null ? "" : nextVal).trim();
+                if (prevStr !== nextStr) {
+                  targetRow[colIdx - 1] = nextVal;
+                  rowChanged = true;
+                }
+              }
+            };
+
+            // Backfill missing candidate metadata if Sheet row was previously sparse
+            if (nameCol > 0 && !String(targetRow[nameCol - 1] || "").trim() && (item.candidateName || item.studentName)) {
+              setIfChanged(nameCol, item.candidateName || item.studentName);
+            }
+            if (contactCol > 0 && !String(targetRow[contactCol - 1] || "").trim() && (item.contact || item.studentPhone)) {
+              setIfChanged(contactCol, item.contact || item.studentPhone);
+            }
+            if (emailCol > 0 && !String(targetRow[emailCol - 1] || "").trim() && (item.email || item.studentEmail)) {
+              setIfChanged(emailCol, item.email || item.studentEmail);
+            }
+            if (progCol > 0 && (!String(targetRow[progCol - 1] || "").trim() || String(targetRow[progCol - 1]).trim().toUpperCase() === "IGNOU") && (item.programmeCode || item.programme)) {
+              setIfChanged(progCol, item.programmeCode || item.programme);
+            }
+            if (dateCol > 0 && !String(targetRow[dateCol - 1] || "").trim() && item.submissionDate) {
+              setIfChanged(dateCol, item.submissionDate);
+            }
+            if (modeCol > 0 && !String(targetRow[modeCol - 1] || "").trim() && item.submissionMode) {
+              setIfChanged(modeCol, item.submissionMode);
+            }
+
+            if (action === "UPDATE_MARKS") {
+              setIfChanged(marksCol, item.marks !== undefined && item.marks !== null && item.marks !== "" ? item.marks : "");
+              setIfChanged(gradeCol, item.grade || "");
+              setIfChanged(statusCol, item.isLocked ? "Marks Locked" : "Evaluated");
+              setIfChanged(lockCol, item.isLocked ? "YES" : "NO");
+            } else {
+              var allotDisplay = evalVal || (evalCodeVal ? ("Evaluator (" + evalCodeVal + ")") : "Unallotted");
+              setIfChanged(evalCol, allotDisplay);
+              if (evalCodeCol > 0) setIfChanged(evalCodeCol, evalCodeVal || "");
+              if (item.marks !== undefined && item.marks !== null && item.marks !== "") {
+                setIfChanged(marksCol, item.marks);
+                if (item.grade) setIfChanged(gradeCol, item.grade);
+                if (item.isLocked !== undefined) setIfChanged(lockCol, item.isLocked ? "YES" : "NO");
+              }
+              var nextStatus = item.status || (evalVal && evalVal !== "Unallotted" ? "Allotted" : "Pending Allotment");
+              setIfChanged(statusCol, nextStatus);
+            }
+
+            if (rowChanged) {
+              modifiedRowMap[matchedRowIdx] = true;
+              updatedCount++;
+            } else {
+              skippedCount++;
+            }
+          } else if (item.allowInsert === true && normTargetEnr && targetCourseRaw) {
+            // Only insert truly new records when explicitly opted-in, and immediately push into data[] to prevent intra-batch duplicates
+            var finalSubId = targetSubId || ("SUB_" + targetEnr + "_" + targetCourseRaw + "_" + (item.session || "July2026").replace(/[^A-Za-z0-9]/g, ""));
             var autoStatus = evalVal && evalVal !== "Unallotted" ? "Allotted" : "Pending Allotment";
             var appendRowVals = buildCourseLedgerRow(colMap, {
               subId: finalSubId,
@@ -2338,8 +2526,8 @@ function doPost(e) {
               contact: item.contact || item.studentPhone || "",
               email: item.email || item.studentEmail || "",
               programmeCode: item.programmeCode || item.programme || "IGNOU",
-              courseCode: targetCourse || item.courseCode || "",
-              componentType: item.componentType || "Theory (TMA)",
+              courseCode: targetCourseRaw,
+              componentType: item.componentType || "Assignment",
               allottedEvaluator: evalVal || "Unallotted",
               evaluatorCode: evalCodeVal || "",
               marks: item.marks !== undefined && item.marks !== null ? item.marks : "",
@@ -2347,19 +2535,170 @@ function doPost(e) {
               status: item.status || autoStatus,
               isLocked: Boolean(item.isLocked),
               submissionDate: item.submissionDate || "",
-              submissionMode: item.submissionMode || "Offline Desk"
+              submissionMode: item.submissionMode || "In-Person (Desk)"
             });
-            ledgerSheet.appendRow(appendRowVals);
-            updatedCount++;
+            while (appendRowVals.length < numCols) appendRowVals.push("");
+            if (appendRowVals.length > numCols) appendRowVals = appendRowVals.slice(0, numCols);
+            rowsToAppend.push(appendRowVals);
+            data.push(appendRowVals);
+            insertedCount++;
+          } else {
+            skippedCount++;
           }
         }
+
+        // Write modified existing rows in bulk per row (1 call per changed row instead of 6+)
+        var existingRowCount = data.length - rowsToAppend.length;
+        for (var mIdxStr in modifiedRowMap) {
+          var mIdx = Number(mIdxStr);
+          if (mIdx >= 1 && mIdx < existingRowCount) {
+            ledgerSheet.getRange(mIdx + 1, 1, 1, numCols).setValues([data[mIdx].slice(0, numCols)]);
+          }
+        }
+
+        // Batch-append all truly new rows in ONE single Sheet write
+        if (rowsToAppend.length > 0) {
+          var startAppendRow = ledgerSheet.getLastRow() + 1;
+          ledgerSheet.getRange(startAppendRow, 1, rowsToAppend.length, numCols).setValues(rowsToAppend);
+        }
+
+        SpreadsheetApp.flush();
       }
     }
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
       action: action,
       updatedCount: updatedCount,
+      insertedCount: insertedCount,
+      skippedCount: skippedCount,
       timestamp: new Date().toISOString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 4b. Safe Canonical Deduplication of Course_Ledger (Merges & Purges Ghost Duplicate Rows)
+  if (action === "DEDUPLICATE_COURSE_LEDGER") {
+    var ledgerSheet = findSheetByAliases(ss, ["Course_Ledger", "courseLedger", "2_Course_Evaluation_Master"]);
+    if (!ledgerSheet || ledgerSheet.getLastRow() <= 1) {
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        action: action,
+        removedCount: 0,
+        remainingCount: 0,
+        message: "Course_Ledger has no duplicate rows."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var colMap = getHeaderMap(ledgerSheet);
+    var data = ledgerSheet.getDataRange().getValues();
+    var enrCol = colMap["enrollmentno"] || colMap["enrollment"] || colMap["enr"] || 3;
+    var nameCol = colMap["candidatename"] || colMap["studentname"] || colMap["name"] || 4;
+    var contactCol = colMap["contactno"] || colMap["contact"] || colMap["mobile"] || 5;
+    var progCol = colMap["programmecode"] || colMap["programme"] || 7;
+    var courseCol = colMap["coursecode"] || colMap["course"] || 8;
+    var compCol = colMap["componenttype"] || colMap["component"] || 9;
+    var evalCol = colMap["allottedevaluator"] || colMap["evaluator"] || 10;
+    var evalCodeCol = colMap["evaluatorcode"] || colMap["evalcode"] || 11;
+    var marksCol = colMap["marks"] || 12;
+    var gradeCol = colMap["grade"] || 13;
+    var statusCol = colMap["status"] || 14;
+    var lockCol = colMap["islocked"] || colMap["locked"] || 15;
+    var dateCol = colMap["submissiondate"] || colMap["date"] || 16;
+
+    var cleanEnr = function(v) {
+      return String(v || "").replace(/^'/, "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    };
+    var cleanCourse = function(v) {
+      var s = String(v || "").toUpperCase();
+      var pIdx = s.indexOf("(");
+      if (pIdx !== -1) s = s.substring(0, pIdx);
+      var bIdx = s.indexOf("[");
+      if (bIdx !== -1) s = s.substring(0, bIdx);
+      return s.replace(/[^A-Za-z0-9]/g, "").replace(/^([A-Z]+)0*(\d+)$/, "$1$2");
+    };
+    var scoreRow = function(r) {
+      var sc = 0;
+      var name = String(r[nameCol - 1] || "").trim();
+      var contact = String(r[contactCol - 1] || "").trim();
+      var prog = String(r[progCol - 1] || "").trim().toUpperCase();
+      var ev = String(r[evalCol - 1] || "").trim();
+      var evCode = evalCodeCol > 0 ? String(r[evalCodeCol - 1] || "").trim() : "";
+      var marks = marksCol > 0 ? String(r[marksCol - 1] || "").trim() : "";
+      var locked = lockCol > 0 ? String(r[lockCol - 1] || "").trim().toUpperCase() : "";
+      var dt = dateCol > 0 ? String(r[dateCol - 1] || "").trim() : "";
+      if (name) sc += 50;
+      if (contact) sc += 20;
+      if (prog && prog !== "IGNOU") sc += 20;
+      if (marks !== "") sc += 30;
+      if (locked === "YES" || locked === "TRUE") sc += 15;
+      if (ev && ev.toLowerCase() !== "unallotted") sc += 15;
+      if (evCode) sc += 10;
+      if (dt) sc += 10;
+      return sc;
+    };
+
+    var groups = {};
+    for (var i = 1; i < data.length; i++) {
+      var r = data[i];
+      var e = cleanEnr(r[enrCol - 1]);
+      var c = cleanCourse(r[courseCol - 1]);
+      if (!e || !c) continue;
+      var compStr = compCol > 0 ? String(r[compCol - 1] || "").toLowerCase() : "";
+      var compKey = compStr.indexOf("prac") !== -1 ? "PRAC" : "ASGN";
+      var key = e + "_" + c + "_" + compKey;
+      if (!groups[key]) groups[key] = [];
+      groups[key].push({ idx: i, row: r, score: scoreRow(r) });
+    }
+
+    var rowsToDelete = [];
+    for (var gk in groups) {
+      var list = groups[gk];
+      if (list.length <= 1) continue;
+      list.sort(function(a, b) { return b.score - a.score; });
+      var keeper = list[0];
+      var keeperRowNum = keeper.idx + 1;
+      var keeperChanged = false;
+
+      for (var d = 1; d < list.length; d++) {
+        var dup = list[d];
+        // Merge any non-empty evaluator or marks onto keeper if keeper is missing them
+        var kEv = String(keeper.row[evalCol - 1] || "").trim();
+        var dEv = String(dup.row[evalCol - 1] || "").trim();
+        if ((!kEv || kEv.toLowerCase() === "unallotted") && dEv && dEv.toLowerCase() !== "unallotted") {
+          keeper.row[evalCol - 1] = dEv;
+          keeperChanged = true;
+        }
+        if (evalCodeCol > 0 && !String(keeper.row[evalCodeCol - 1] || "").trim() && String(dup.row[evalCodeCol - 1] || "").trim()) {
+          keeper.row[evalCodeCol - 1] = dup.row[evalCodeCol - 1];
+          keeperChanged = true;
+        }
+        if (marksCol > 0 && String(keeper.row[marksCol - 1] || "").trim() === "" && String(dup.row[marksCol - 1] || "").trim() !== "") {
+          keeper.row[marksCol - 1] = dup.row[marksCol - 1];
+          if (gradeCol > 0 && dup.row[gradeCol - 1]) keeper.row[gradeCol - 1] = dup.row[gradeCol - 1];
+          if (statusCol > 0 && dup.row[statusCol - 1]) keeper.row[statusCol - 1] = dup.row[statusCol - 1];
+          if (lockCol > 0 && dup.row[lockCol - 1]) keeper.row[lockCol - 1] = dup.row[lockCol - 1];
+          keeperChanged = true;
+        }
+        rowsToDelete.push(dup.idx + 1);
+      }
+
+      if (keeperChanged) {
+        ledgerSheet.getRange(keeperRowNum, 1, 1, keeper.row.length).setValues([keeper.row]);
+      }
+    }
+
+    rowsToDelete.sort(function(a, b) { return b - a; });
+    for (var del = 0; del < rowsToDelete.length; del++) {
+      ledgerSheet.deleteRow(rowsToDelete[del]);
+    }
+    SpreadsheetApp.flush();
+
+    var remaining = Math.max(0, ledgerSheet.getLastRow() - 1);
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "success",
+      action: action,
+      removedCount: rowsToDelete.length,
+      remainingCount: remaining,
+      message: "Removed " + rowsToDelete.length + " duplicate row(s) from Course_Ledger. " + remaining + " unique records preserved."
     })).setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -2488,6 +2827,11 @@ function doPost(e) {
 
   return ContentService.createTextOutput(JSON.stringify({ status: "success", action: action }))
     .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (relErr) {}
+    }
+  }
 }
 
 function findSheetByAliases(ss, aliases) {
@@ -2623,7 +2967,7 @@ export async function postRepairCourseLedger(records?: any[]): Promise<ApiRespon
 
   // Direct fetch fallback
   try {
-    const directRes = await fetch(getFullAppsScriptUrl(), {
+    await fetch(getFullAppsScriptUrl(), {
       method: 'POST',
       mode: 'no-cors',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2641,6 +2985,78 @@ export async function postRepairCourseLedger(records?: any[]): Promise<ApiRespon
       message: err.message || 'Failed to dispatch repair command.',
     };
   }
+}
+
+/**
+ * Safely merges & removes duplicate ghost rows in Google Sheets Course_Ledger
+ */
+export async function postDeduplicateCourseLedger(): Promise<{
+  status: 'success' | 'needs_script_update' | 'error';
+  removedCount: number;
+  remainingCount: number;
+  message: string;
+}> {
+  const payload = {
+    action: 'DEDUPLICATE_COURSE_LEDGER',
+    scriptUrl: getCustomScriptUrl(),
+    payload: {
+      timestamp: new Date().toISOString(),
+    },
+  };
+
+  try {
+    const proxyRes = await fetch('/api/sheets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(45000),
+    });
+
+    if (proxyRes.ok) {
+      const data = await proxyRes.json();
+      if (data.status === 'needs_script_update' || (data.status === 'success' && data.removedCount === undefined)) {
+        return {
+          status: 'needs_script_update',
+          removedCount: 0,
+          remainingCount: 0,
+          message:
+            data.message ||
+            'Your deployed Google Apps Script needs a one-time update with the latest Code.gs below to enable one-click duplicate cleanup inside Google Sheets.',
+        };
+      }
+      if (data.status === 'success') {
+        return {
+          status: 'success',
+          removedCount: Number(data.removedCount || 0),
+          remainingCount: Number(data.remainingCount || 0),
+          message:
+            data.message ||
+            `Removed ${data.removedCount || 0} duplicate row(s) from Course_Ledger.`,
+        };
+      }
+      return {
+        status: 'error',
+        removedCount: 0,
+        remainingCount: 0,
+        message: data.message || 'Failed to deduplicate Google Sheet.',
+      };
+    }
+  } catch (err: any) {
+    console.warn('[postDeduplicateCourseLedger error]:', err);
+    return {
+      status: 'error',
+      removedCount: 0,
+      remainingCount: 0,
+      message: err.message || 'Network error while deduplicating Google Sheet.',
+    };
+  }
+
+  return {
+    status: 'error',
+    removedCount: 0,
+    remainingCount: 0,
+    message: 'Could not reach the Google Sheets proxy endpoint.',
+  };
 }
 
 export async function postSyncAdmissions(_records: any[]): Promise<ApiResponse> {
