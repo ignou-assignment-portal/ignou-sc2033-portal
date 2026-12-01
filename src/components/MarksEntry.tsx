@@ -1,26 +1,25 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
-import { calculateIGNOUGrade, formatDate, getIgnouGrade, isPracticalCourse, isDualComponentCourse } from '../utils/helpers';
+import {
+  calculateIGNOUGrade,
+  formatDate,
+  isPracticalCourse,
+  isDualComponentCourse,
+  areCourseCodesEqual,
+} from '../utils/helpers';
 import { CoordinatorPinChallengeModal } from './CoordinatorPinChallengeModal';
 import {
   Award,
   BookOpen,
-  Check,
   Search,
   Printer,
-  FileCheck,
-  Percent,
   CheckCircle2,
-  AlertCircle,
-  HelpCircle,
   Lock,
   Unlock,
   Stamp,
-  ShieldCheck,
-  ShieldAlert,
   FlaskConical,
-  Layers,
-  Sparkles,
+  GraduationCap,
+  RotateCcw,
 } from 'lucide-react';
 
 export const MarksEntry: React.FC = () => {
@@ -51,23 +50,123 @@ export const MarksEntry: React.FC = () => {
     action: () => {},
   });
 
-  // Extract all unique course codes submitted in the current session
-  const activeCourseCodes = useMemo(() => {
-    const codes = new Set<string>();
+  // In-app confirmation state for scoped batch locking (replaces window.confirm)
+  const [batchLockConfirm, setBatchLockConfirm] = useState<{
+    isOpen: boolean;
+    componentType: 'Assignment' | 'Practical';
+    count: number;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const getRecordProgramme = useCallback((rec: any): string => {
+    return String(
+      rec?.programmeCode || rec?.programme || rec?.Programme_Code || rec?.Programme || ''
+    )
+      .trim()
+      .toUpperCase();
+  }, []);
+
+  const [selectedProgramme, setSelectedProgramme] = useState<string>('ALL');
+
+  // Extract all unique Programmes submitted in the current session with distinct candidate & course counts
+  const programmeStats = useMemo(() => {
+    const map = new Map<string, { enrollments: Set<string>; courses: Set<string> }>();
+
+    const ensureProg = (prog: string) => {
+      let entry = map.get(prog);
+      if (!entry) {
+        entry = { enrollments: new Set<string>(), courses: new Set<string>() };
+        map.set(prog, entry);
+      }
+      return entry;
+    };
+
     sessionIntakes.forEach((r: any) => {
+      const prog = getRecordProgramme(r);
+      if (!prog) return;
+      const entry = ensureProg(prog);
+      const enr = String(r.enrollmentNo || r.Enrollment_No || r.id || '').trim();
+      if (enr) entry.enrollments.add(enr);
       const courses = r.courseCodes || r.courses || [];
       if (Array.isArray(courses)) {
         courses.forEach((c: any) => {
-          if (c) codes.add(c.trim().toUpperCase());
+          const clean = String(c || '').trim().toUpperCase();
+          if (clean) entry.courses.add(clean);
         });
       }
     });
+
     sessionCourseEvaluations.forEach((ce: any) => {
-      const code = ce.courseCode || ce.Course_Code;
-      if (code) codes.add(code.trim().toUpperCase());
+      const prog = getRecordProgramme(ce);
+      if (!prog) return;
+      const entry = ensureProg(prog);
+      const enr = String(ce.enrollmentNo || ce.Enrollment_No || '').trim();
+      if (enr) entry.enrollments.add(enr);
+      const code = String(ce.courseCode || ce.Course_Code || '').trim().toUpperCase();
+      if (code) entry.courses.add(code);
     });
-    return Array.from(codes).filter(Boolean).sort();
-  }, [sessionIntakes, sessionCourseEvaluations]);
+
+    return Array.from(map.entries())
+      .map(([code, data]) => ({
+        code,
+        studentCount: data.enrollments.size,
+        courseCount: data.courses.size,
+      }))
+      .sort((a, b) => a.code.localeCompare(b.code));
+  }, [sessionIntakes, sessionCourseEvaluations, getRecordProgramme]);
+
+  const totalUniqueSessionCandidates = useMemo(() => {
+    const set = new Set<string>();
+    sessionIntakes.forEach((r: any) => {
+      const enr = String(r.enrollmentNo || r.Enrollment_No || r.id || '').trim();
+      if (enr) set.add(enr);
+    });
+    return set.size;
+  }, [sessionIntakes]);
+
+  // Reset selectedProgramme to ALL if session switches and programme is no longer present
+  React.useEffect(() => {
+    if (
+      selectedProgramme !== 'ALL' &&
+      !programmeStats.some((p) => p.code === selectedProgramme)
+    ) {
+      setSelectedProgramme('ALL');
+    }
+  }, [programmeStats, selectedProgramme]);
+
+  // Extract unique course codes submitted in the current session, scoped by selectedProgramme
+  // Deduplicates formatting variants (e.g. IBO-1 vs IBO001), preferring hyphenated display codes
+  const activeCourseCodes = useMemo(() => {
+    const canonicalDisplay = new Map<string, string>();
+
+    const registerCode = (raw: any) => {
+      const clean = String(raw || '').trim().toUpperCase();
+      if (!clean) return;
+      const key = clean.replace(/[^A-Z0-9]/g, '').replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+      const existing = canonicalDisplay.get(key);
+      if (!existing) {
+        canonicalDisplay.set(key, clean);
+      } else if (!existing.includes('-') && clean.includes('-')) {
+        // Prefer standard hyphenated IGNOU format (e.g. IBO-1) when both exist
+        canonicalDisplay.set(key, clean);
+      }
+    };
+
+    sessionIntakes.forEach((r: any) => {
+      if (selectedProgramme !== 'ALL' && getRecordProgramme(r) !== selectedProgramme) return;
+      const courses = r.courseCodes || r.courses || [];
+      if (Array.isArray(courses)) {
+        courses.forEach(registerCode);
+      }
+    });
+
+    sessionCourseEvaluations.forEach((ce: any) => {
+      if (selectedProgramme !== 'ALL' && getRecordProgramme(ce) !== selectedProgramme) return;
+      registerCode(ce.courseCode || ce.Course_Code);
+    });
+
+    return Array.from(canonicalDisplay.values()).filter(Boolean).sort();
+  }, [sessionIntakes, sessionCourseEvaluations, selectedProgramme, getRecordProgramme]);
 
   const [selectedCourse, setSelectedCourse] = useState<string>(() => {
     return activeCourseCodes[0] || '';
@@ -76,33 +175,53 @@ export const MarksEntry: React.FC = () => {
   const [searchFilter, setSearchFilter] = useState('');
   const [isAwardListModalOpen, setIsAwardListModalOpen] = useState(false);
 
-  // Auto-populate Course Selection in Stage 3 & Registers & Tracking:
+  // Synchronize Course Selection whenever Programme or Session changes
   React.useEffect(() => {
-    if (!selectedCourse && activeCourseCodes.length > 0) {
+    if (activeCourseCodes.length === 0) {
+      if (selectedCourse !== '') setSelectedCourse('');
+      return;
+    }
+    const stillValid = activeCourseCodes.some((c) => areCourseCodesEqual(c, selectedCourse));
+    if (!selectedCourse || !stillValid) {
       setSelectedCourse(activeCourseCodes[0]);
     }
   }, [activeCourseCodes, selectedCourse]);
 
-  // Students who submitted the selected course in current session
+  // Precompute Programme-scoped candidate counts for each course button
+  const courseCandidateCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    activeCourseCodes.forEach((code) => {
+      counts[code] = sessionIntakes.filter((r: any) => {
+        if (selectedProgramme !== 'ALL' && getRecordProgramme(r) !== selectedProgramme) return false;
+        const courses = r.courseCodes || r.courses || [];
+        return (
+          Array.isArray(courses) &&
+          courses.some((c: string) => areCourseCodesEqual(c, code))
+        );
+      }).length;
+    });
+    return counts;
+  }, [activeCourseCodes, sessionIntakes, selectedProgramme, getRecordProgramme]);
+
+  // Students who submitted the selected course (and match selectedProgramme) in current session
   const enrolledStudents = useMemo(() => {
     if (!selectedCourse) return [];
     return sessionIntakes.filter((r: any) => {
+      if (selectedProgramme !== 'ALL' && getRecordProgramme(r) !== selectedProgramme) return false;
       const courses = r.courseCodes || r.courses || [];
       return (
         Array.isArray(courses) &&
-        courses.map((c: string) => c.toUpperCase()).includes(selectedCourse.toUpperCase())
+        courses.some((c: string) => areCourseCodesEqual(c, selectedCourse))
       );
     });
-  }, [sessionIntakes, selectedCourse]);
+  }, [sessionIntakes, selectedCourse, selectedProgramme, getRecordProgramme]);
 
   // Determine if course has Practical component
   const courseHasPractical = useMemo(() => {
     if (!selectedCourse) return false;
     if (isDualComponentCourse(selectedCourse) || isPracticalCourse(selectedCourse)) return true;
     return enrolledStudents.some((s: any) =>
-      (s.practicalCourses || []).some(
-        (c: string) => c.trim().toUpperCase() === selectedCourse.toUpperCase()
-      )
+      (s.practicalCourses || []).some((c: string) => areCourseCodesEqual(c, selectedCourse))
     );
   }, [selectedCourse, enrolledStudents]);
 
@@ -110,14 +229,18 @@ export const MarksEntry: React.FC = () => {
   const getStudentAssignmentMark = useCallback(
     (student: any, courseCode: string): number | null => {
       const cleanCourse = courseCode.trim().toUpperCase();
-      const directMark = student.marks?.[cleanCourse];
-      if (directMark !== null && directMark !== undefined && directMark !== '') {
-        return Number(directMark);
+      if (student.marks && typeof student.marks === 'object') {
+        const directKey = Object.keys(student.marks).find((k) => areCourseCodesEqual(k, cleanCourse));
+        const directMark = directKey ? student.marks[directKey] : undefined;
+        if (directMark !== null && directMark !== undefined && directMark !== '') {
+          return Number(directMark);
+        }
       }
       const matchingEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse) &&
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse)) &&
           (!e.componentType || e.componentType === 'Assignment' || !e.isPractical)
       );
       if (matchingEval) {
@@ -141,16 +264,22 @@ export const MarksEntry: React.FC = () => {
   const getStudentPracticalMark = useCallback(
     (student: any, courseCode: string): number | null => {
       const cleanCourse = courseCode.trim().toUpperCase();
-      const directPrac = student.practicalMarks?.[cleanCourse];
-      if (directPrac !== null && directPrac !== undefined && directPrac !== '') {
-        return Number(directPrac);
+      if (student.practicalMarks && typeof student.practicalMarks === 'object') {
+        const directKey = Object.keys(student.practicalMarks).find((k) =>
+          areCourseCodesEqual(k, cleanCourse)
+        );
+        const directPrac = directKey ? student.practicalMarks[directKey] : undefined;
+        if (directPrac !== null && directPrac !== undefined && directPrac !== '') {
+          return Number(directPrac);
+        }
       }
 
       // Check evaluation record specifically marked as Practical
       const matchingPracEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse) &&
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse)) &&
           (e.componentType === 'Practical' || e.isPractical)
       );
       if (
@@ -166,7 +295,8 @@ export const MarksEntry: React.FC = () => {
       const anyMatchingEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse)
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse))
       );
       if (
         anyMatchingEval &&
@@ -189,7 +319,8 @@ export const MarksEntry: React.FC = () => {
       const matchingEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse) &&
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse)) &&
           (!e.componentType || e.componentType === 'Assignment' || !e.isPractical)
       );
       return {
@@ -208,7 +339,8 @@ export const MarksEntry: React.FC = () => {
       const matchingPracEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse) &&
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse)) &&
           (e.componentType === 'Practical' || e.isPractical)
       );
       if (matchingPracEval) {
@@ -221,7 +353,8 @@ export const MarksEntry: React.FC = () => {
       const anyMatchingEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === cleanCourse || e.Course_Code === cleanCourse)
+          (areCourseCodesEqual(e.courseCode, cleanCourse) ||
+            areCourseCodesEqual(e.Course_Code, cleanCourse))
       );
       return {
         isLocked: !!anyMatchingEval?.isPracticalLocked,
@@ -344,7 +477,8 @@ export const MarksEntry: React.FC = () => {
     const matchingEval = sessionCourseEvaluations.find(
       (e: any) =>
         (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-        (e.courseCode === selectedCourse || e.Course_Code === selectedCourse) &&
+        (areCourseCodesEqual(e.courseCode, selectedCourse) ||
+          areCourseCodesEqual(e.Course_Code, selectedCourse)) &&
         (isPrac ? (e.componentType === 'Practical' || e.isPractical) : (!e.componentType || e.componentType === 'Assignment' || !e.isPractical))
     );
 
@@ -381,8 +515,9 @@ export const MarksEntry: React.FC = () => {
 
     if (currentMark === null || currentMark === undefined) {
       if (isLockAction) {
-        alert(
-          `Cannot lock ${componentType.toLowerCase()} mark: A valid numerical mark (0-100) must be recorded before locking.`
+        showToast(
+          `Cannot lock ${componentType.toLowerCase()} mark: enter a valid mark (0–100) before locking.`,
+          'warning'
         );
         return;
       }
@@ -398,7 +533,9 @@ export const MarksEntry: React.FC = () => {
         setPinChallenge({
           isOpen: true,
           title: `Coordinator Authorization: Lock Marks for ${student.enrollmentNo}`,
-          description: `Locking continuous evaluation marks for course ${selectedCourse} requires Coordinator PIN authorization.`,
+          description: `Locking continuous evaluation marks for course ${selectedCourse}${
+            selectedProgramme !== 'ALL' ? ` (${selectedProgramme})` : ''
+          } requires Coordinator PIN authorization.`,
           action: () => executeSaveAndLock(student, componentType, isLockAction, currentMark),
         });
         return;
@@ -430,7 +567,8 @@ export const MarksEntry: React.FC = () => {
       const matchingEval = sessionCourseEvaluations.find(
         (e: any) =>
           (e.enrollmentNo === student.enrollmentNo || e.Enrollment_No === student.enrollmentNo) &&
-          (e.courseCode === selectedCourse || e.Course_Code === selectedCourse) &&
+          (areCourseCodesEqual(e.courseCode, selectedCourse) ||
+            areCourseCodesEqual(e.Course_Code, selectedCourse)) &&
           (isPrac ? (e.componentType === 'Practical' || e.isPractical) : (!e.componentType || e.componentType === 'Assignment' || !e.isPractical))
       );
 
@@ -468,8 +606,8 @@ export const MarksEntry: React.FC = () => {
     await unlockAction();
   };
 
-  // Batch lock actions
-  const handleBatchLockAssignments = async () => {
+  // Batch lock actions (strictly scoped to active Programme + Course)
+  const handleBatchLockAssignments = () => {
     const toLock = enrolledStudents.filter((s) => {
       const mark = getStudentAssignmentMark(s, selectedCourse);
       const lock = getAssignmentLockState(s, selectedCourse);
@@ -477,20 +615,43 @@ export const MarksEntry: React.FC = () => {
     });
 
     if (toLock.length === 0) return;
-    if (
-      !window.confirm(
-        `Save & Lock Assignment (TMA) marks for ${toLock.length} student(s) in course ${selectedCourse}?`
-      )
-    ) {
+
+    const perm = canPerformOperation('marks_locking');
+    if (!perm.allowed) {
+      showToast('Marks locking is forbidden for your role.', 'error');
       return;
     }
 
-    for (const student of toLock) {
-      await handleSaveAndLockComponent(student, 'Assignment', true);
-    }
+    const executeBatch = async () => {
+      for (const student of toLock) {
+        const mark = getStudentAssignmentMark(student, selectedCourse);
+        await executeSaveAndLock(student, 'Assignment', true, mark);
+      }
+    };
+
+    setBatchLockConfirm({
+      isOpen: true,
+      componentType: 'Assignment',
+      count: toLock.length,
+      onConfirm: () => {
+        setBatchLockConfirm(null);
+        if (perm.requiresPin) {
+          setPinChallenge({
+            isOpen: true,
+            title: `Coordinator Authorization: Batch Lock TMA Marks (${toLock.length})`,
+            description: `Locking Assignment (TMA) marks for ${toLock.length} candidate(s) in ${selectedCourse}${
+              selectedProgramme !== 'ALL' ? ` · Programme ${selectedProgramme}` : ''
+            }.`,
+            action: executeBatch,
+          });
+        } else {
+          executeBatch();
+        }
+      },
+    });
   };
 
-  const handleBatchLockPracticals = async () => {
+  const handleBatchLockPracticals = () => {
     const toLock = enrolledStudents.filter((s) => {
       const mark = getStudentPracticalMark(s, selectedCourse);
       const lock = getPracticalLockState(s, selectedCourse);
@@ -498,17 +659,40 @@ export const MarksEntry: React.FC = () => {
     });
 
     if (toLock.length === 0) return;
-    if (
-      !window.confirm(
-        `Save & Lock Practical (Lab) marks for ${toLock.length} student(s) in course ${selectedCourse}?`
-      )
-    ) {
+
+    const perm = canPerformOperation('marks_locking');
+    if (!perm.allowed) {
+      showToast('Marks locking is forbidden for your role.', 'error');
       return;
     }
 
-    for (const student of toLock) {
-      await handleSaveAndLockComponent(student, 'Practical', true);
-    }
+    const executeBatch = async () => {
+      for (const student of toLock) {
+        const mark = getStudentPracticalMark(student, selectedCourse);
+        await executeSaveAndLock(student, 'Practical', true, mark);
+      }
+    };
+
+    setBatchLockConfirm({
+      isOpen: true,
+      componentType: 'Practical',
+      count: toLock.length,
+      onConfirm: () => {
+        setBatchLockConfirm(null);
+        if (perm.requiresPin) {
+          setPinChallenge({
+            isOpen: true,
+            title: `Coordinator Authorization: Batch Lock Practical Marks (${toLock.length})`,
+            description: `Locking Practical (Lab) marks for ${toLock.length} candidate(s) in ${selectedCourse}${
+              selectedProgramme !== 'ALL' ? ` · Programme ${selectedProgramme}` : ''
+            }.`,
+            action: executeBatch,
+          });
+        } else {
+          executeBatch();
+        }
+      },
+    });
   };
 
   return (
@@ -563,85 +747,180 @@ export const MarksEntry: React.FC = () => {
         </div>
       </div>
 
-      {/* Course Selector Ribbon */}
-      <div className="bg-white border border-zinc-200 rounded-2xl p-4 shadow-xs">
-        <div className="flex items-center justify-between gap-2 mb-2.5">
-          <span className="text-xs font-bold uppercase text-zinc-500 tracking-wider">
-            Select Course Module for Marks Entry ({currentSession})
-          </span>
-          {courseHasPractical && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-900 border border-purple-200">
-              <FlaskConical className="w-3 h-3 text-purple-700" />
-              <span>Course includes Practical Component</span>
-            </span>
+      {/* Unified Programme & Course Filter Bar */}
+      <div className="bg-white border border-zinc-200 rounded-2xl p-4 shadow-xs space-y-3.5">
+        {/* Row 1: Programme Selector */}
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-600">
+              <GraduationCap className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span className="font-semibold text-zinc-900">Select Programme</span>
+              <span aria-hidden="true" className="text-zinc-300">·</span>
+              <span className="text-zinc-500 font-mono tabular-nums">
+                {currentSession} · {programmeStats.length} active
+              </span>
+            </div>
+
+            {selectedProgramme !== 'ALL' && (
+              <button
+                type="button"
+                onClick={() => setSelectedProgramme('ALL')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset Programme</span>
+              </button>
+            )}
+          </div>
+
+          {programmeStats.length === 0 ? (
+            <div className="text-xs text-zinc-400 py-2">
+              No programmes with submissions in {currentSession}.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedProgramme('ALL')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                  selectedProgramme === 'ALL'
+                    ? 'bg-indigo-950 text-white shadow-xs'
+                    : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border border-zinc-200'
+                }`}
+              >
+                <span>All Programmes</span>
+                <span
+                  className={`font-mono tabular-nums text-[11px] ${
+                    selectedProgramme === 'ALL' ? 'text-indigo-200' : 'text-zinc-500'
+                  }`}
+                >
+                  {totalUniqueSessionCandidates}
+                </span>
+              </button>
+
+              {programmeStats.map((prog) => {
+                const isSelected = selectedProgramme === prog.code;
+                return (
+                  <button
+                    type="button"
+                    key={prog.code}
+                    onClick={() => setSelectedProgramme(prog.code)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'bg-indigo-950 text-white shadow-xs'
+                        : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border border-zinc-200'
+                    }`}
+                    title={`${prog.code}: ${prog.studentCount} candidate(s) across ${prog.courseCount} course(s)`}
+                  >
+                    <span>{prog.code}</span>
+                    <span
+                      className={`font-mono tabular-nums text-[11px] font-medium ${
+                        isSelected ? 'text-indigo-200' : 'text-zinc-500'
+                      }`}
+                    >
+                      {prog.studentCount}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
 
-        {activeCourseCodes.length === 0 ? (
-          <div className="text-xs text-zinc-400 py-4 text-center">
-            No courses submitted yet in {currentSession}.
-          </div>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {activeCourseCodes.map((code) => {
-              const count = sessionIntakes.filter((r: any) => {
-                const courses = r.courseCodes || r.courses || [];
-                return (
-                  Array.isArray(courses) &&
-                  courses.map((c: string) => c.toUpperCase()).includes(code.toUpperCase())
-                );
-              }).length;
-              const isSelected = selectedCourse === code;
-              const isDual = isDualComponentCourse(code);
-              const isPrac = isPracticalCourse(code);
+        {/* Hairline Divider & Row 2: Course Module Selector */}
+        <div className="pt-3.5 border-t border-zinc-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-600">
+              <BookOpen className="w-4 h-4 text-zinc-500 shrink-0" />
+              <span className="font-semibold text-zinc-900">Select Course Module</span>
+              <span aria-hidden="true" className="text-zinc-300">·</span>
+              <span className="text-zinc-500 font-mono tabular-nums">
+                {selectedProgramme === 'ALL' ? 'All Programmes' : `${selectedProgramme} Programme`} · {activeCourseCodes.length} courses
+              </span>
+            </div>
 
-              return (
-                <button
-                  key={code}
-                  onClick={() => setSelectedCourse(code)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition flex items-center gap-2 cursor-pointer ${
-                    isSelected
-                      ? 'bg-indigo-950 text-white shadow-xs'
-                      : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border border-zinc-200'
-                  }`}
-                >
-                  <span>{code}</span>
-                  {isDual && (
-                    <span className="px-1 py-0.2 rounded text-[8px] bg-amber-400 text-amber-950 font-sans font-black">
-                      TMA+PRAC
-                    </span>
-                  )}
-                  {isPrac && !isDual && (
-                    <span className="px-1 py-0.2 rounded text-[8px] bg-purple-400 text-purple-950 font-sans font-black">
-                      PRAC
-                    </span>
-                  )}
-                  <span
-                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-sans ${
-                      isSelected ? 'bg-indigo-700 text-white' : 'bg-zinc-200 text-zinc-600'
+            {courseHasPractical && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-purple-800 whitespace-nowrap shrink-0">
+                <FlaskConical className="w-3.5 h-3.5 text-purple-700" />
+                <span>Includes Practical Component</span>
+              </span>
+            )}
+          </div>
+
+          {activeCourseCodes.length === 0 ? (
+            <div className="text-xs text-zinc-400 py-4 text-center">
+              No courses submitted yet{' '}
+              {selectedProgramme !== 'ALL' ? `for programme ${selectedProgramme} ` : ''}
+              in {currentSession}.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {activeCourseCodes.map((code) => {
+                const count = courseCandidateCounts[code] || 0;
+                const isSelected = selectedCourse === code;
+                const isDual = isDualComponentCourse(code);
+                const isPrac = isPracticalCourse(code);
+
+                return (
+                  <button
+                    type="button"
+                    key={code}
+                    onClick={() => setSelectedCourse(code)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'bg-indigo-950 text-white shadow-xs'
+                        : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border border-zinc-200'
                     }`}
                   >
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+                    <span>{code}</span>
+                    {isDual && (
+                      <span
+                        className={`text-[10px] font-sans font-semibold ${
+                          isSelected ? 'text-amber-300' : 'text-amber-700'
+                        }`}
+                      >
+                        TMA+PRAC
+                      </span>
+                    )}
+                    {isPrac && !isDual && (
+                      <span
+                        className={`text-[10px] font-sans font-semibold ${
+                          isSelected ? 'text-purple-300' : 'text-purple-700'
+                        }`}
+                      >
+                        PRAC
+                      </span>
+                    )}
+                    <span
+                      className={`text-[11px] font-mono tabular-nums font-medium ${
+                        isSelected ? 'text-indigo-200' : 'text-zinc-500'
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {selectedCourse && (
         <>
-          {/* Quick Metrics for Selected Course */}
+          {/* Quick Metrics for Selected Programme & Course */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
             <div className="bg-white p-3.5 rounded-xl border border-zinc-200 shadow-2xs">
-              <span className="text-[10px] text-zinc-500 uppercase font-bold block">
+              <span className="text-[11px] text-zinc-500 font-semibold block">
                 Total Enrolled Candidates
               </span>
-              <span className="text-xl font-black text-zinc-900 mt-1 block">
+              <span className="text-xl font-black text-zinc-900 mt-1 block font-mono tabular-nums">
                 {stats.total}
               </span>
-              <span className="text-[10px] text-zinc-400">Course: {selectedCourse}</span>
+              <span className="text-[11px] text-zinc-500 font-mono">
+                {selectedCourse}
+                {selectedProgramme !== 'ALL' ? ` · ${selectedProgramme}` : ' · All Programmes'}
+              </span>
             </div>
 
             <div className="bg-amber-50/50 p-3.5 rounded-xl border border-amber-200 shadow-2xs">
@@ -690,15 +969,20 @@ export const MarksEntry: React.FC = () => {
           {/* Student Marks Table with Side-by-Side Assignment and Practical Fields */}
           <div className="bg-white border border-zinc-200 rounded-2xl shadow-xs overflow-hidden">
             <div className="p-4 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-3 bg-zinc-50">
-              <div className="flex items-center gap-2">
-                <span className="font-mono font-bold text-sm text-indigo-950 px-2 py-0.5 bg-indigo-100 rounded">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600">
+                <span className="font-mono font-bold text-sm text-indigo-950">
                   {selectedCourse}
                 </span>
-                <span className="text-xs text-zinc-700 font-semibold">
-                  Marks Award Register ({filteredStudents.length} Students)
+                <span aria-hidden="true" className="text-zinc-300">·</span>
+                <span className="font-semibold text-zinc-800">
+                  {selectedProgramme === 'ALL' ? 'All Programmes' : `Programme ${selectedProgramme}`}
                 </span>
-                <span className="text-[11px] text-zinc-500 hidden sm:inline">
-                  • Separate TMA & Practical storage
+                <span aria-hidden="true" className="text-zinc-300">·</span>
+                <span className="font-mono tabular-nums text-zinc-700">
+                  {filteredStudents.length} Students
+                </span>
+                <span className="text-zinc-500 hidden sm:inline">
+                  · Separate TMA &amp; Practical storage
                 </span>
               </div>
 
@@ -749,8 +1033,30 @@ export const MarksEntry: React.FC = () => {
                 <tbody className="divide-y divide-zinc-200">
                   {filteredStudents.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-zinc-400">
-                        No students found for course {selectedCourse}.
+                      <td colSpan={8} className="py-8 text-center text-zinc-500">
+                        <div className="space-y-2">
+                          <p>
+                            No students found for course <span className="font-mono font-bold text-zinc-800">{selectedCourse}</span>
+                            {selectedProgramme !== 'ALL' ? (
+                              <>
+                                {' '}in programme <span className="font-mono font-bold text-zinc-800">{selectedProgramme}</span>
+                              </>
+                            ) : null}
+                            {searchFilter.trim() ? ` matching "${searchFilter.trim()}"` : ''}.
+                          </p>
+                          {(selectedProgramme !== 'ALL' || searchFilter.trim()) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSearchFilter('');
+                                setSelectedProgramme('ALL');
+                              }}
+                              className="px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition cursor-pointer"
+                            >
+                              Clear filters
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ) : (
@@ -765,8 +1071,9 @@ export const MarksEntry: React.FC = () => {
                       const pracLock = getPracticalLockState(student, selectedCourse);
 
                       const hasStudentEnrolledPrac =
-                        (student.practicalCourses || []).includes(selectedCourse) ||
-                        courseHasPractical;
+                        (student.practicalCourses || []).some((c: string) =>
+                          areCourseCodesEqual(c, selectedCourse)
+                        ) || courseHasPractical;
 
                       return (
                         <tr
@@ -1016,19 +1323,21 @@ export const MarksEntry: React.FC = () => {
               <div className="font-semibold text-xs flex items-center gap-2">
                 <Printer className="w-4 h-4 text-emerald-400" />
                 <span>
-                  IGNOU TE-Award Sheet Preview ({selectedCourse}) — Assignment & Practical Separate
-                  Format
+                  IGNOU TE-Award Sheet Preview ({selectedCourse}
+                  {selectedProgramme !== 'ALL' ? ` · ${selectedProgramme}` : ''}) — Assignment &amp; Practical Separate Format
                 </span>
               </div>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => window.print()}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   Print Award Sheet
                 </button>
                 <button
+                  type="button"
                   onClick={() => setIsAwardListModalOpen(false)}
                   className="px-2 py-1 text-zinc-400 hover:text-white text-xs font-bold cursor-pointer"
                 >
@@ -1053,8 +1362,16 @@ export const MarksEntry: React.FC = () => {
                 </div>
               </div>
 
-              {/* Course & Session Info Bar */}
-              <div className="grid grid-cols-4 gap-2 my-4 text-xs border border-zinc-300 p-2.5 rounded bg-zinc-50">
+              {/* Programme, Course & Session Info Bar */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 my-4 text-xs border border-zinc-300 p-2.5 rounded bg-zinc-50">
+                <div>
+                  <span className="text-zinc-500 font-bold block text-[10px] uppercase">
+                    Programme:
+                  </span>
+                  <span className="font-mono font-black text-sm text-zinc-900">
+                    {selectedProgramme === 'ALL' ? 'All Programmes' : selectedProgramme}
+                  </span>
+                </div>
                 <div>
                   <span className="text-zinc-500 font-bold block text-[10px] uppercase">
                     Course Code:
@@ -1074,14 +1391,16 @@ export const MarksEntry: React.FC = () => {
                     Max Marks:
                   </span>
                   <span className="font-bold text-zinc-900">
-                    100 per component (Pass: 40)
+                    100 / comp (Pass: 40)
                   </span>
                 </div>
                 <div>
                   <span className="text-zinc-500 font-bold block text-[10px] uppercase">
                     Total Candidates:
                   </span>
-                  <span className="font-bold text-zinc-900">{enrolledStudents.length}</span>
+                  <span className="font-mono font-bold tabular-nums text-zinc-900">
+                    {enrolledStudents.length}
+                  </span>
                 </div>
               </div>
 
@@ -1117,22 +1436,27 @@ export const MarksEntry: React.FC = () => {
 
                     return (
                       <tr key={`${student.id || student.enrollmentNo}-${i}`}>
-                        <td className="py-2 px-2 border-r border-zinc-300 text-center font-mono">
+                        <td className="py-2 px-2 border-r border-zinc-300 text-center font-mono tabular-nums">
                           {i + 1}
                         </td>
-                        <td className="py-2 px-3 border-r border-zinc-300 font-mono font-bold">
-                          {student.enrollmentNo}
+                        <td className="py-2 px-3 border-r border-zinc-300 font-mono font-bold tabular-nums">
+                          <div>{student.enrollmentNo}</div>
+                          {selectedProgramme === 'ALL' && student.programmeCode && (
+                            <div className="text-[10px] font-sans font-normal text-zinc-500">
+                              {student.programmeCode}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2 px-3 border-r border-zinc-300 font-medium">
                           {student.studentName}
                         </td>
-                        <td className="py-2 px-3 border-r border-zinc-300 text-center font-mono font-bold text-sm bg-amber-50/20">
+                        <td className="py-2 px-3 border-r border-zinc-300 text-center font-mono font-bold tabular-nums text-sm bg-amber-50/20">
                           {asgnM !== null && asgnM !== undefined ? asgnM : 'AB'}
                         </td>
                         <td className="py-2 px-2 border-r border-zinc-300 text-center font-bold">
                           {asgnG}
                         </td>
-                        <td className="py-2 px-3 border-r border-zinc-300 text-center font-mono font-bold text-sm bg-purple-50/20">
+                        <td className="py-2 px-3 border-r border-zinc-300 text-center font-mono font-bold tabular-nums text-sm bg-purple-50/20">
                           {pracM !== null && pracM !== undefined ? pracM : '—'}
                         </td>
                         <td className="py-2 px-2 border-r border-zinc-300 text-center font-bold">
@@ -1153,8 +1477,10 @@ export const MarksEntry: React.FC = () => {
                   <div className="font-bold text-zinc-800">Evaluator Certification:</div>
                   <p className="text-[10px] text-zinc-600 mt-1 leading-relaxed">
                     Certified that all Assignment (TMA) scripts and Practical / Lab records received
-                    under course {selectedCourse} have been evaluated by me strictly according to IGNOU
-                    criteria. Assignment and Practical marks have been awarded and recorded separately.
+                    under course {selectedCourse}
+                    {selectedProgramme !== 'ALL' ? ` (Programme: ${selectedProgramme})` : ''} have
+                    been evaluated by me strictly according to IGNOU criteria. Assignment and
+                    Practical marks have been awarded and recorded separately.
                   </p>
                   <div className="mt-6">
                     <div className="w-48 border-b border-zinc-800 mb-1"></div>
@@ -1181,6 +1507,7 @@ export const MarksEntry: React.FC = () => {
 
             <div className="bg-zinc-50 px-6 py-3 border-t border-zinc-200 text-right print:hidden">
               <button
+                type="button"
                 onClick={() => setIsAwardListModalOpen(false)}
                 className="px-4 py-1.5 bg-zinc-200 hover:bg-zinc-300 text-zinc-800 rounded-lg text-xs font-semibold cursor-pointer"
               >
@@ -1190,6 +1517,79 @@ export const MarksEntry: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Scoped Batch Lock Confirmation Dialog */}
+      {batchLockConfirm?.isOpen && (
+        <div className="fixed inset-0 bg-zinc-950/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-zinc-200 shadow-xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 shrink-0">
+                <Lock className="w-4 h-4 text-amber-700" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-zinc-900">
+                  Lock {batchLockConfirm.componentType} Marks ({batchLockConfirm.count})
+                </h3>
+                <p className="text-xs text-zinc-600 leading-relaxed">
+                  Save and lock{' '}
+                  <strong className="text-zinc-900">
+                    {batchLockConfirm.componentType === 'Assignment'
+                      ? 'Assignment (TMA)'
+                      : 'Practical (Lab)'}
+                  </strong>{' '}
+                  marks for{' '}
+                  <strong className="font-mono text-zinc-900">{batchLockConfirm.count}</strong>{' '}
+                  candidate(s) in course{' '}
+                  <strong className="font-mono text-zinc-900">{selectedCourse}</strong>
+                  {selectedProgramme !== 'ALL' ? (
+                    <>
+                      {' '}under programme{' '}
+                      <strong className="font-mono text-zinc-900">{selectedProgramme}</strong>
+                    </>
+                  ) : (
+                    ' across all programmes'
+                  )}
+                  ?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100">
+              <button
+                type="button"
+                onClick={() => setBatchLockConfirm(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={batchLockConfirm.onConfirm}
+                className={`px-3.5 py-2 text-xs font-semibold text-white rounded-lg transition cursor-pointer ${
+                  batchLockConfirm.componentType === 'Assignment'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-purple-600 hover:bg-purple-700'
+                }`}
+              >
+                Confirm &amp; Lock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Coordinator PIN Challenge Modal */}
+      <CoordinatorPinChallengeModal
+        isOpen={pinChallenge.isOpen}
+        actionTitle={pinChallenge.title}
+        actionDescription={pinChallenge.description}
+        onClose={() => setPinChallenge((prev) => ({ ...prev, isOpen: false }))}
+        onSuccess={() => {
+          const action = pinChallenge.action;
+          setPinChallenge((prev) => ({ ...prev, isOpen: false }));
+          action();
+        }}
+      />
     </div>
   );
 };
