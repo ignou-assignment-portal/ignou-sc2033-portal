@@ -78,7 +78,11 @@ const DashboardContent: React.FC<DashboardContentProps> = ({ onViewHome }) => {
           }`}>
             <ErrorBoundary fallbackTitle="Workspace Desk Encountered an Issue">
               {activeTab === 'INTAKE_DESK' && <IntakeDesk />}
-              {activeTab === 'EVALUATION_MASTER' && <CourseEvaluationMaster />}
+              {activeTab === 'EVALUATION_MASTER' && (
+                <CourseEvaluationMaster
+                  onNavigateToSedAwardSheets={isAdmin ? () => setActiveTab('SED_AWARD_SHEETS') : undefined}
+                />
+              )}
               {isAdmin && activeTab === 'SUBMISSIONS_TRACKER' && <CourseSubmissionsTracker />}
               {isAdmin && activeTab === 'INTAKE_REGISTER' && <IntakeRegister />}
               {isAdmin && activeTab === 'SED_AWARD_SHEETS' && <RegionalCentreSEDAwardSheet />}

@@ -1,7 +1,7 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useApp, norm } from '../context/AppContext';
 import { CourseEvaluationRecord, Evaluator } from '../types';
-import { calculateIGNOUGrade, formatDate } from '../utils/helpers';
+import { calculateIGNOUGrade, formatDate, areCourseCodesEqual } from '../utils/helpers';
 import { SCRIPT_URL } from '../services/sheetsService';
 import { CoordinatorPinChallengeModal } from './CoordinatorPinChallengeModal';
 import { StatusHistoryModal } from './StatusHistoryModal';
@@ -20,6 +20,8 @@ import {
   FileCheck2,
   Printer,
   ChevronDown,
+  ChevronRight,
+  ArrowRight,
   UserX,
   Sparkles,
   Info,
@@ -35,9 +37,17 @@ import {
   X,
   Download,
   Upload,
+  GraduationCap,
+  RotateCcw,
 } from 'lucide-react';
 
-export const CourseEvaluationMaster: React.FC = () => {
+interface CourseEvaluationMasterProps {
+  onNavigateToSedAwardSheets?: () => void;
+}
+
+export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
+  onNavigateToSedAwardSheets,
+}) => {
   const {
     currentSession,
     courseLedger,
@@ -96,6 +106,8 @@ export const CourseEvaluationMaster: React.FC = () => {
 
   // Filters & Search
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedProgrammeFilter, setSelectedProgrammeFilter] = useState<string>('ALL');
+  const [selectedEvaluatorFilter, setSelectedEvaluatorFilter] = useState<string>('ALL');
   const [selectedCourseFilter, setSelectedCourseFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [lockFilter, setLockFilter] = useState<string>('ALL');
@@ -106,9 +118,11 @@ export const CourseEvaluationMaster: React.FC = () => {
   const [batchEvaluatorId, setBatchEvaluatorId] = useState<string>('');
   const [batchMessage, setBatchMessage] = useState<string | null>(null);
 
-  // Print Award Sheet Modal
+  // Print Award Sheet Modal (scoped to Programme, Academic Counsellor, and Course)
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
-  const [printCourseCode, setPrintCourseCode] = useState<string>('');
+  const [printProgrammeFilter, setPrintProgrammeFilter] = useState<string>('ALL');
+  const [printEvaluatorFilter, setPrintEvaluatorFilter] = useState<string>('ALL');
+  const [printCourseCode, setPrintCourseCode] = useState<string>('ALL');
 
   const normalizeSession = (s: any) => norm(s);
 
@@ -116,15 +130,129 @@ export const CourseEvaluationMaster: React.FC = () => {
     return sessionCourseEvaluations;
   }, [sessionCourseEvaluations]);
 
-  // Extract all distinct course codes in active session
-  const distinctCourses = useMemo(() => {
-    const set = new Set<string>();
-    filteredLedger.forEach((rec: any) => {
-      const code = rec.Course_Code || rec.courseCode || rec["Course Code"];
-      if (code) set.add(code);
-    });
-    return Array.from(set).sort();
-  }, [filteredLedger]);
+  // Helper resolvers for consistent Programme, Course, Counsellor, and Status normalization
+  const getRecordProgramme = useCallback((rec: any): string => {
+    return String(
+      rec?.Programme_Code || rec?.programmeCode || rec?.Programme || rec?.programme || ''
+    )
+      .trim()
+      .toUpperCase();
+  }, []);
+
+  const getRecordCourseCode = useCallback((rec: any): string => {
+    return String(rec?.Course_Code || rec?.courseCode || rec?.['Course Code'] || '')
+      .trim()
+      .toUpperCase();
+  }, []);
+
+  const getRecordNumericMarks = useCallback((rec: any): number | null => {
+    const rawMarks =
+      rec?.Marks !== undefined && rec?.Marks !== '' && rec?.Marks !== null
+        ? rec.Marks
+        : rec?.marks !== undefined && rec?.marks !== '' && rec?.marks !== null
+        ? rec.marks
+        : null;
+    if (rawMarks === null || rawMarks === undefined || rawMarks === '') return null;
+    const n = Number(rawMarks);
+    return isNaN(n) ? null : n;
+  }, []);
+
+  const getRecordIsLocked = useCallback((rec: any): boolean => {
+    return Boolean(
+      rec?.isLocked ||
+        rec?.Status === 'Locked' ||
+        rec?.status === 'Locked' ||
+        rec?.Status === 'Marks Locked' ||
+        rec?.status === 'Marks Locked'
+    );
+  }, []);
+
+  const resolveRecordEvaluator = useCallback(
+    (
+      rec: any
+    ): { key: string; label: string; isUnallotted: boolean; evaluatorObj: Evaluator | null } => {
+      const rawAllotted = String(
+        rec?.Allotted_Evaluator || rec?.allottedEvaluator || ''
+      ).trim();
+      const rawName = String(rec?.evaluatorName || '').trim();
+      const rawCode = String(rec?.evaluatorCode || '').trim();
+      const rawId = String(rec?.evaluatorId || '').trim();
+
+      const matchedEv = evaluators.find((e) => {
+        if (rawId && (e.id === rawId || e.evaluatorCode === rawId)) return true;
+        if (
+          rawCode &&
+          e.evaluatorCode &&
+          rawCode.toUpperCase() === String(e.evaluatorCode).toUpperCase()
+        ) {
+          return true;
+        }
+        const eName = String(e.evaluatorName || e.name || '').trim().toLowerCase();
+        const eCode = String(e.evaluatorCode || '').trim().toLowerCase();
+        if (rawName && eName) {
+          const rName = rawName.toLowerCase();
+          if (rName === eName || rName.includes(eName) || eName.includes(rName)) return true;
+        }
+        if (rawAllotted && rawAllotted.toLowerCase() !== 'unallotted') {
+          const rAllot = rawAllotted.toLowerCase();
+          if (eCode && rAllot.includes(eCode)) return true;
+          if (eName && rAllot.includes(eName)) return true;
+        }
+        return false;
+      });
+
+      if (matchedEv) {
+        const displayName = matchedEv.evaluatorName || matchedEv.name;
+        const displayLabel = matchedEv.evaluatorCode
+          ? `${displayName} (${matchedEv.evaluatorCode})`
+          : displayName;
+        return {
+          key: `EV::${matchedEv.id || matchedEv.evaluatorCode || displayName.toLowerCase()}`,
+          label: displayLabel,
+          isUnallotted: false,
+          evaluatorObj: matchedEv,
+        };
+      }
+
+      const fallbackRaw =
+        rawAllotted && rawAllotted.toLowerCase() !== 'unallotted'
+          ? rawAllotted
+          : rawName && rawName.toLowerCase() !== 'unallotted'
+          ? rawCode
+            ? `${rawName} (${rawCode})`
+            : rawName
+          : '';
+
+      if (fallbackRaw) {
+        return {
+          key: `RAW::${fallbackRaw.toLowerCase()}`,
+          label: fallbackRaw,
+          isUnallotted: false,
+          evaluatorObj: null,
+        };
+      }
+
+      return {
+        key: 'UNALLOTTED',
+        label: 'Unallotted',
+        isUnallotted: true,
+        evaluatorObj: null,
+      };
+    },
+    [evaluators]
+  );
+
+  const getRecordLifecycleStatus = useCallback(
+    (rec: any): 'Pending Allotment' | 'Allotted' | 'Evaluated' | 'Marks Locked' => {
+      if (getRecordIsLocked(rec)) return 'Marks Locked';
+      const marks = getRecordNumericMarks(rec);
+      if (marks !== null) return 'Evaluated';
+      const ev = resolveRecordEvaluator(rec);
+      if (!ev.isUnallotted) return 'Allotted';
+      return 'Pending Allotment';
+    },
+    [getRecordIsLocked, getRecordNumericMarks, resolveRecordEvaluator]
+  );
 
   // Active academic counsellors sorted alphabetically
   const activeEvaluatorsSorted = useMemo(() => {
@@ -137,25 +265,181 @@ export const CourseEvaluationMaster: React.FC = () => {
       });
   }, [evaluators]);
 
-  // Filtered rows
-  const filteredRecords = useMemo(() => {
-    return filteredLedger.filter((rec: any) => {
-      const course = rec.Course_Code || rec.courseCode || rec["Course Code"] || "";
-      const status = rec.Status || rec.status || "Pending";
-      const isLocked = Boolean(rec.isLocked || rec.Status === 'Locked' || rec.status === 'Locked' || rec.status === 'Marks Locked');
-      const enr = String(rec.Enrollment_No || rec.enrollmentNo || rec["Enrollment No"] || "");
-      const name = String(rec.Candidate_Name || rec.candidateName || rec["Candidate Name"] || rec.studentName || "");
-      const subKey = String(rec.Sub_ID || rec.subId || rec.submissionKey || rec.id || "");
-      const evaluator = String(rec.Allotted_Evaluator || rec.allottedEvaluator || rec.evaluatorName || "");
-      const token = String(rec.Token_No || rec.tokenNo || "");
-      const prog = String(rec.Programme || rec.programme || rec.programmeCode || "");
+  // Distinct Programmes in active session with script counts
+  const distinctProgrammes = useMemo(() => {
+    const counts = new Map<string, number>();
+    filteredLedger.forEach((rec: any) => {
+      const prog = getRecordProgramme(rec);
+      if (!prog) return;
+      counts.set(prog, (counts.get(prog) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([code, count]) => ({ code, count }))
+      .sort((a, b) => a.code.localeCompare(b.code));
+  }, [filteredLedger, getRecordProgramme]);
 
-      // Course code filter
-      if (selectedCourseFilter !== 'ALL' && course !== selectedCourseFilter) {
+  // Reset Programme filter if session changes and Programme no longer exists
+  useEffect(() => {
+    if (
+      selectedProgrammeFilter !== 'ALL' &&
+      !distinctProgrammes.some((p) => p.code === selectedProgrammeFilter)
+    ) {
+      setSelectedProgrammeFilter('ALL');
+    }
+  }, [distinctProgrammes, selectedProgrammeFilter]);
+
+  // Records scoped to selected Programme (used to compute Counsellor dropdown counts)
+  const programmeScopedLedger = useMemo(() => {
+    if (selectedProgrammeFilter === 'ALL') return filteredLedger;
+    return filteredLedger.filter((rec: any) => getRecordProgramme(rec) === selectedProgrammeFilter);
+  }, [filteredLedger, selectedProgrammeFilter, getRecordProgramme]);
+
+  // Distinct Academic Counsellor options: All active directory counsellors + any legacy assigned counsellors in ledger
+  const counsellorFilterOptions = useMemo(() => {
+    const map = new Map<
+      string,
+      { key: string; label: string; department: string; count: number }
+    >();
+
+    activeEvaluatorsSorted.forEach((ev) => {
+      const displayName = ev.evaluatorName || ev.name;
+      const key = `EV::${ev.id || ev.evaluatorCode || displayName.toLowerCase()}`;
+      const label = ev.evaluatorCode ? `${displayName} (${ev.evaluatorCode})` : displayName;
+      map.set(key, {
+        key,
+        label,
+        department: ev.department || ev.designation || 'Academic Counsellor',
+        count: 0,
+      });
+    });
+
+    let unallottedCount = 0;
+
+    programmeScopedLedger.forEach((rec: any) => {
+      const resolved = resolveRecordEvaluator(rec);
+      if (resolved.isUnallotted) {
+        unallottedCount += 1;
+        return;
+      }
+      const existing = map.get(resolved.key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(resolved.key, {
+          key: resolved.key,
+          label: resolved.label,
+          department:
+            resolved.evaluatorObj?.department ||
+            resolved.evaluatorObj?.designation ||
+            'Assigned Counsellor',
+          count: 1,
+        });
+      }
+    });
+
+    const items = Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+    return { items, unallottedCount };
+  }, [activeEvaluatorsSorted, programmeScopedLedger, resolveRecordEvaluator]);
+
+  // Reset Counsellor filter if session/programme changes and a legacy RAW counsellor no longer exists
+  useEffect(() => {
+    if (
+      selectedEvaluatorFilter !== 'ALL' &&
+      selectedEvaluatorFilter !== 'UNALLOTTED' &&
+      !counsellorFilterOptions.items.some((c) => c.key === selectedEvaluatorFilter)
+    ) {
+      setSelectedEvaluatorFilter('ALL');
+    }
+  }, [counsellorFilterOptions, selectedEvaluatorFilter]);
+
+  // Records scoped by Programme + Academic Counsellor (used to cascade Course list)
+  const programmeAndEvaluatorLedger = useMemo(() => {
+    return programmeScopedLedger.filter((rec: any) => {
+      if (selectedEvaluatorFilter === 'ALL') return true;
+      const resolved = resolveRecordEvaluator(rec);
+      if (selectedEvaluatorFilter === 'UNALLOTTED') return resolved.isUnallotted;
+      return resolved.key === selectedEvaluatorFilter;
+    });
+  }, [programmeScopedLedger, selectedEvaluatorFilter, resolveRecordEvaluator]);
+
+  // Helper to deduplicate canonical course codes (e.g. IBO-1 vs IBO001 -> prefers hyphenated)
+  const buildCanonicalCourseList = useCallback(
+    (records: any[]) => {
+      const canonicalDisplay = new Map<string, string>();
+      records.forEach((rec: any) => {
+        const clean = getRecordCourseCode(rec);
+        if (!clean) return;
+        const key = clean.replace(/[^A-Z0-9]/g, '').replace(/^([A-Z]+)0*(\d+)$/, '$1$2');
+        const existing = canonicalDisplay.get(key);
+        if (!existing) {
+          canonicalDisplay.set(key, clean);
+        } else if (!existing.includes('-') && clean.includes('-')) {
+          canonicalDisplay.set(key, clean);
+        }
+      });
+      return Array.from(canonicalDisplay.values()).sort((a, b) => a.localeCompare(b));
+    },
+    [getRecordCourseCode]
+  );
+
+  // Extract cascading distinct course codes in current Programme + Counsellor scope
+  const distinctCourses = useMemo(() => {
+    return buildCanonicalCourseList(programmeAndEvaluatorLedger);
+  }, [programmeAndEvaluatorLedger, buildCanonicalCourseList]);
+
+  // Auto-reset Course filter to ALL if selected course is no longer in the cascading scope
+  useEffect(() => {
+    if (
+      selectedCourseFilter !== 'ALL' &&
+      !distinctCourses.some((c) => areCourseCodesEqual(c, selectedCourseFilter))
+    ) {
+      setSelectedCourseFilter('ALL');
+    }
+  }, [distinctCourses, selectedCourseFilter]);
+
+  // KPI & Workflow Stepper Scope: Programme + specific Academic Counsellor + Course
+  // Keeps all 4 workflow step counts live when clicking Step 1 (UNALLOTTED) to filter the table
+  const kpiScopeLedger = useMemo(() => {
+    return programmeScopedLedger.filter((rec: any) => {
+      if (selectedEvaluatorFilter !== 'ALL' && selectedEvaluatorFilter !== 'UNALLOTTED') {
+        const resolved = resolveRecordEvaluator(rec);
+        if (resolved.key !== selectedEvaluatorFilter) return false;
+      }
+      if (selectedCourseFilter !== 'ALL') {
+        const course = getRecordCourseCode(rec);
+        if (!areCourseCodesEqual(course, selectedCourseFilter)) return false;
+      }
+      return true;
+    });
+  }, [
+    programmeScopedLedger,
+    selectedEvaluatorFilter,
+    selectedCourseFilter,
+    resolveRecordEvaluator,
+    getRecordCourseCode,
+  ]);
+
+  // Filtered rows for Desktop Table & Mobile Cards
+  const filteredRecords = useMemo(() => {
+    return programmeAndEvaluatorLedger.filter((rec: any) => {
+      const course = getRecordCourseCode(rec);
+      const lifecycleStatus = getRecordLifecycleStatus(rec);
+      const isLocked = getRecordIsLocked(rec);
+      const enr = String(rec.Enrollment_No || rec.enrollmentNo || rec['Enrollment No'] || '');
+      const name = String(
+        rec.Candidate_Name || rec.candidateName || rec['Candidate Name'] || rec.studentName || ''
+      );
+      const subKey = String(rec.Sub_ID || rec.subId || rec.submissionKey || rec.id || '');
+      const evaluator = resolveRecordEvaluator(rec).label;
+      const token = String(rec.Token_No || rec.tokenNo || '');
+      const prog = getRecordProgramme(rec);
+
+      // Course code filter (tolerant match for hyphenated vs padded codes)
+      if (selectedCourseFilter !== 'ALL' && !areCourseCodesEqual(course, selectedCourseFilter)) {
         return false;
       }
       // Status filter
-      if (statusFilter !== 'ALL' && status !== statusFilter) {
+      if (statusFilter !== 'ALL' && lifecycleStatus !== statusFilter) {
         return false;
       }
       // Lock filter
@@ -172,13 +456,229 @@ export const CourseEvaluationMaster: React.FC = () => {
         const matchEvaluator = evaluator.toLowerCase().includes(q);
         const matchToken = token.toLowerCase().includes(q);
         const matchProg = prog.toLowerCase().includes(q);
-        if (!matchEnr && !matchName && !matchKey && !matchCourse && !matchEvaluator && !matchToken && !matchProg) {
+        if (
+          !matchEnr &&
+          !matchName &&
+          !matchKey &&
+          !matchCourse &&
+          !matchEvaluator &&
+          !matchToken &&
+          !matchProg
+        ) {
           return false;
         }
       }
       return true;
     });
-  }, [filteredLedger, selectedCourseFilter, statusFilter, lockFilter, searchQuery]);
+  }, [
+    programmeAndEvaluatorLedger,
+    selectedCourseFilter,
+    statusFilter,
+    lockFilter,
+    searchQuery,
+    getRecordCourseCode,
+    getRecordLifecycleStatus,
+    getRecordIsLocked,
+    resolveRecordEvaluator,
+    getRecordProgramme,
+  ]);
+
+  // Automatically prune checked selectedIds that are no longer visible after filter narrowing
+  useEffect(() => {
+    const visibleIds = new Set(
+      filteredRecords.map((r: any) => r.id || r.Sub_ID || r.subId || r.submissionKey)
+    );
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => visibleIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [filteredRecords]);
+
+  const hasActiveFilters =
+    selectedProgrammeFilter !== 'ALL' ||
+    selectedEvaluatorFilter !== 'ALL' ||
+    selectedCourseFilter !== 'ALL' ||
+    statusFilter !== 'ALL' ||
+    lockFilter !== 'ALL' ||
+    searchQuery.trim() !== '';
+
+  const resetAllFilters = () => {
+    setSelectedProgrammeFilter('ALL');
+    setSelectedEvaluatorFilter('ALL');
+    setSelectedCourseFilter('ALL');
+    setStatusFilter('ALL');
+    setLockFilter('ALL');
+    setSearchQuery('');
+  };
+
+  const selectedCounsellorLabel = useMemo(() => {
+    if (selectedEvaluatorFilter === 'ALL') return 'All Counsellors';
+    if (selectedEvaluatorFilter === 'UNALLOTTED') return 'Unallotted Only';
+    return (
+      counsellorFilterOptions.items.find((c) => c.key === selectedEvaluatorFilter)?.label ||
+      'Selected Counsellor'
+    );
+  }, [selectedEvaluatorFilter, counsellorFilterOptions]);
+
+  // Open Print Award Sheet Modal pre-scoped to current Programme, Counsellor, and Course
+  const openScopedPrintModal = () => {
+    setPrintProgrammeFilter(selectedProgrammeFilter);
+    setPrintEvaluatorFilter(selectedEvaluatorFilter);
+    setPrintCourseCode(selectedCourseFilter);
+    setIsPrintModalOpen(true);
+  };
+
+  // Cascading course options inside the Print Award Sheet Modal
+  const printModalCounsellorOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    activeEvaluatorsSorted.forEach((ev) => {
+      const displayName = ev.evaluatorName || ev.name;
+      const key = `EV::${ev.id || ev.evaluatorCode || displayName.toLowerCase()}`;
+      map.set(key, ev.evaluatorCode ? `${displayName} (${ev.evaluatorCode})` : displayName);
+    });
+    filteredLedger.forEach((rec: any) => {
+      if (printProgrammeFilter !== 'ALL' && getRecordProgramme(rec) !== printProgrammeFilter) {
+        return;
+      }
+      const resolved = resolveRecordEvaluator(rec);
+      if (!resolved.isUnallotted && !map.has(resolved.key)) {
+        map.set(resolved.key, resolved.label);
+      }
+    });
+    return Array.from(map.entries())
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [
+    activeEvaluatorsSorted,
+    filteredLedger,
+    printProgrammeFilter,
+    getRecordProgramme,
+    resolveRecordEvaluator,
+  ]);
+
+  const printModalCourses = useMemo(() => {
+    const scoped = filteredLedger.filter((rec: any) => {
+      if (printProgrammeFilter !== 'ALL' && getRecordProgramme(rec) !== printProgrammeFilter) {
+        return false;
+      }
+      if (printEvaluatorFilter !== 'ALL') {
+        const resolved = resolveRecordEvaluator(rec);
+        if (printEvaluatorFilter === 'UNALLOTTED') {
+          if (!resolved.isUnallotted) return false;
+        } else if (resolved.key !== printEvaluatorFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return buildCanonicalCourseList(scoped);
+  }, [
+    filteredLedger,
+    printProgrammeFilter,
+    printEvaluatorFilter,
+    getRecordProgramme,
+    resolveRecordEvaluator,
+    buildCanonicalCourseList,
+  ]);
+
+  useEffect(() => {
+    if (
+      printCourseCode !== 'ALL' &&
+      !printModalCourses.some((c) => areCourseCodesEqual(c, printCourseCode))
+    ) {
+      setPrintCourseCode('ALL');
+    }
+  }, [printModalCourses, printCourseCode]);
+
+  const printModalRecords = useMemo(() => {
+    return filteredLedger.filter((rec: any) => {
+      if (printProgrammeFilter !== 'ALL' && getRecordProgramme(rec) !== printProgrammeFilter) {
+        return false;
+      }
+      if (printEvaluatorFilter !== 'ALL') {
+        const resolved = resolveRecordEvaluator(rec);
+        if (printEvaluatorFilter === 'UNALLOTTED') {
+          if (!resolved.isUnallotted) return false;
+        } else if (resolved.key !== printEvaluatorFilter) {
+          return false;
+        }
+      }
+      if (printCourseCode !== 'ALL') {
+        if (!areCourseCodesEqual(getRecordCourseCode(rec), printCourseCode)) return false;
+      }
+      return true;
+    });
+  }, [
+    filteredLedger,
+    printProgrammeFilter,
+    printEvaluatorFilter,
+    printCourseCode,
+    getRecordProgramme,
+    resolveRecordEvaluator,
+    getRecordCourseCode,
+  ]);
+
+  const printModalCounsellorDisplay = useMemo(() => {
+    if (printEvaluatorFilter === 'ALL') return 'ALL COUNSELLORS';
+    if (printEvaluatorFilter === 'UNALLOTTED') return 'UNALLOTTED SCRIPTS';
+    return (
+      printModalCounsellorOptions.find((c) => c.key === printEvaluatorFilter)?.label ||
+      'SELECTED COUNSELLOR'
+    );
+  }, [printEvaluatorFilter, printModalCounsellorOptions]);
+
+  // Interactive 4-Step Workflow Bar state & click handlers
+  const activeWorkflowStep = useMemo<1 | 2 | 3 | 4 | null>(() => {
+    if (isPrintModalOpen) return 4;
+    if (selectedEvaluatorFilter === 'UNALLOTTED' || statusFilter === 'Pending Allotment') return 1;
+    if (statusFilter === 'Allotted') return 2;
+    if (statusFilter === 'Evaluated') return 3;
+    if (statusFilter === 'Marks Locked' || lockFilter === 'LOCKED') return 4;
+    return null;
+  }, [isPrintModalOpen, selectedEvaluatorFilter, statusFilter, lockFilter]);
+
+  const handleWorkflowStepClick = (step: 1 | 2 | 3 | 4) => {
+    if (step === 1) {
+      if (activeWorkflowStep === 1) {
+        setSelectedEvaluatorFilter('ALL');
+        setStatusFilter('ALL');
+      } else {
+        setSelectedEvaluatorFilter('UNALLOTTED');
+        setStatusFilter('ALL');
+        setLockFilter('ALL');
+      }
+      return;
+    }
+    if (step === 2) {
+      if (activeWorkflowStep === 2) {
+        setStatusFilter('ALL');
+        setLockFilter('ALL');
+      } else {
+        if (selectedEvaluatorFilter === 'UNALLOTTED') {
+          setSelectedEvaluatorFilter('ALL');
+        }
+        setStatusFilter('Allotted');
+        setLockFilter('UNLOCKED');
+      }
+      return;
+    }
+    if (step === 3) {
+      if (activeWorkflowStep === 3) {
+        setStatusFilter('ALL');
+        setLockFilter('ALL');
+      } else {
+        if (selectedEvaluatorFilter === 'UNALLOTTED') {
+          setSelectedEvaluatorFilter('ALL');
+        }
+        setStatusFilter('Evaluated');
+        setLockFilter('UNLOCKED');
+      }
+      return;
+    }
+    if (step === 4) {
+      openScopedPrintModal();
+    }
+  };
 
   // Evaluator lookup
   const getEvaluator = (id: string | null | undefined) => {
@@ -204,7 +704,9 @@ export const CourseEvaluationMaster: React.FC = () => {
   // Checkbox selection handlers
   const handleSelectAll = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.checked) {
-      setSelectedIds(filteredRecords.map((r) => r.id));
+      setSelectedIds(
+        filteredRecords.map((r: any) => r.id || r.Sub_ID || r.subId || r.submissionKey)
+      );
     } else {
       setSelectedIds([]);
     }
@@ -386,26 +888,13 @@ export const CourseEvaluationMaster: React.FC = () => {
     );
   };
 
-  // Statistics calculation for active session
+  // Statistics calculation scoped to active Programme, Counsellor, and Course
   const summaryStats = useMemo(() => {
-    const total = filteredLedger.length;
-    const pendingAllotment = filteredLedger.filter((r: any) => {
-      const ev = r.Allotted_Evaluator || r.allottedEvaluator || r.evaluatorName || r.evaluatorId;
-      return !ev || ev === "Unallotted";
-    }).length;
-    const allotted = filteredLedger.filter((r: any) => {
-      const ev = r.Allotted_Evaluator || r.allottedEvaluator || r.evaluatorName || r.evaluatorId;
-      const m = r.Marks !== undefined && r.Marks !== "" && r.Marks !== null ? r.Marks : r.marks;
-      return ev && ev !== "Unallotted" && (m === null || m === undefined || m === "");
-    }).length;
-    const evaluated = filteredLedger.filter((r: any) => {
-      const m = r.Marks !== undefined && r.Marks !== "" && r.Marks !== null ? r.Marks : r.marks;
-      const isLocked = Boolean(r.isLocked || r.Status === 'Locked' || r.status === 'Locked' || r.status === 'Marks Locked');
-      return m !== null && m !== undefined && m !== "" && !isLocked;
-    }).length;
-    const locked = filteredLedger.filter((r: any) => {
-      return Boolean(r.isLocked || r.Status === 'Locked' || r.status === 'Locked' || r.status === 'Marks Locked');
-    }).length;
+    const total = kpiScopeLedger.length;
+    let pendingAllotment = 0;
+    let allotted = 0;
+    let evaluated = 0;
+    let locked = 0;
 
     // Grades tally
     let gradeA = 0;
@@ -416,9 +905,14 @@ export const CourseEvaluationMaster: React.FC = () => {
     let totalMarksSum = 0;
     let marksCount = 0;
 
-    filteredLedger.forEach((r: any) => {
-      const rawM = r.Marks !== undefined && r.Marks !== "" && r.Marks !== null ? r.Marks : r.marks;
-      const numM = rawM !== null && rawM !== undefined && rawM !== "" && !isNaN(Number(rawM)) ? Number(rawM) : null;
+    kpiScopeLedger.forEach((r: any) => {
+      const stage = getRecordLifecycleStatus(r);
+      if (stage === 'Marks Locked') locked++;
+      else if (stage === 'Evaluated') evaluated++;
+      else if (stage === 'Allotted') allotted++;
+      else pendingAllotment++;
+
+      const numM = getRecordNumericMarks(r);
       if (numM !== null) {
         marksCount++;
         totalMarksSum += numM;
@@ -450,7 +944,7 @@ export const CourseEvaluationMaster: React.FC = () => {
       averageMark,
       passRate,
     };
-  }, [filteredLedger]);
+  }, [kpiScopeLedger, getRecordLifecycleStatus, getRecordNumericMarks]);
 
   return (
     <div className="space-y-6">
@@ -502,23 +996,20 @@ export const CourseEvaluationMaster: React.FC = () => {
             </button>
 
             <button
-              onClick={() => {
-                setPrintCourseCode(selectedCourseFilter !== 'ALL' ? selectedCourseFilter : distinctCourses[0] || '');
-                setIsPrintModalOpen(true);
-              }}
-              className="px-3.5 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs"
+              onClick={openScopedPrintModal}
+              className="px-3.5 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs whitespace-nowrap shrink-0 min-h-[38px]"
             >
               <Printer className="w-3.5 h-3.5 text-zinc-600" />
               <span>Print Official Award Sheet</span>
             </button>
 
             {isAdmin ? (
-              <div className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-xl text-xs font-medium text-indigo-900">
+              <div className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-xl text-xs font-medium text-indigo-900 whitespace-nowrap shrink-0">
                 <ShieldCheck className="w-4 h-4 text-indigo-600" />
                 <span>Coordinator Mode: Unlock Enabled</span>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 border border-amber-200 rounded-xl text-xs font-medium text-amber-900">
+              <div className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 border border-amber-200 rounded-xl text-xs font-medium text-amber-900 whitespace-nowrap shrink-0">
                 <ShieldAlert className="w-4 h-4 text-amber-600" />
                 <span>Desk Official: Read-Only for Locked Scripts</span>
               </div>
@@ -526,82 +1017,288 @@ export const CourseEvaluationMaster: React.FC = () => {
           </div>
         </div>
 
-        {/* Real-Time Metrics Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-6 pt-5 border-t border-zinc-100">
+        {/* Active Scope Metadata Strip (unboxed, typographic separators) */}
+        <div className="mt-5 pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-zinc-700">Active Scope</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Programme:{' '}
+              <strong className="text-zinc-900 font-mono">
+                {selectedProgrammeFilter === 'ALL' ? 'All Programmes' : selectedProgrammeFilter}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Counsellor:{' '}
+              <strong className="text-zinc-900">{selectedCounsellorLabel}</strong>
+            </span>
+            {selectedCourseFilter !== 'ALL' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Course:{' '}
+                  <strong className="text-zinc-900 font-mono">{selectedCourseFilter}</strong>
+                </span>
+              </>
+            )}
+          </div>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:text-indigo-900 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset Filters</span>
+            </button>
+          )}
+        </div>
+
+        {/* Real-Time Metrics Strip (Scoped to Programme, Counsellor, and Course) */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3">
           <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-3">
-            <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block">
+            <span className="text-[11px] font-semibold text-zinc-600 block">
               Total Unpacked Scripts
             </span>
-            <span className="text-2xl font-black text-zinc-900 mt-0.5 block font-mono">
+            <span className="text-2xl font-black text-zinc-900 mt-0.5 block font-mono tabular-nums">
               {summaryStats.total}
             </span>
-            <span className="text-[10px] text-zinc-500">1:N split from Intakes</span>
+            <span className="text-[11px] text-zinc-500">1:N split from Intakes</span>
           </div>
 
           <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-3">
-            <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
+            <span className="text-[11px] font-semibold text-amber-800 block">
               Pending Allotment
             </span>
-            <span className="text-2xl font-black text-amber-900 mt-0.5 block font-mono">
+            <span className="text-2xl font-black text-amber-900 mt-0.5 block font-mono tabular-nums">
               {summaryStats.pendingAllotment}
             </span>
-            <span className="text-[10px] text-amber-700">Awaiting Counsellor</span>
+            <span className="text-[11px] text-amber-700">Awaiting Counsellor</span>
           </div>
 
           <div className="bg-blue-50/70 border border-blue-200/80 rounded-xl p-3">
-            <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wider block">
+            <span className="text-[11px] font-semibold text-blue-800 block">
               Under Evaluation
             </span>
-            <span className="text-2xl font-black text-blue-900 mt-0.5 block font-mono">
+            <span className="text-2xl font-black text-blue-900 mt-0.5 block font-mono tabular-nums">
               {summaryStats.allotted}
             </span>
-            <span className="text-[10px] text-blue-700">Allotted to Counsellors</span>
+            <span className="text-[11px] text-blue-700">Allotted to Counsellors</span>
           </div>
 
           <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-3">
-            <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
+            <span className="text-[11px] font-semibold text-emerald-800 block">
               Marks Entered
             </span>
-            <span className="text-2xl font-black text-emerald-900 mt-0.5 block font-mono">
+            <span className="text-2xl font-black text-emerald-900 mt-0.5 block font-mono tabular-nums">
               {summaryStats.evaluated}
             </span>
-            <span className="text-[10px] text-emerald-700">Ready for Verification</span>
+            <span className="text-[11px] text-emerald-700">Ready for Verification</span>
           </div>
 
           <div className="bg-purple-50/70 border border-purple-200/80 rounded-xl p-3 col-span-2 sm:col-span-1">
-            <span className="text-[10px] font-bold text-purple-800 uppercase tracking-wider block">
+            <span className="text-[11px] font-semibold text-purple-800 block">
               Locked & Verified
             </span>
-            <span className="text-2xl font-black text-purple-900 mt-0.5 block font-mono">
+            <span className="text-2xl font-black text-purple-900 mt-0.5 block font-mono tabular-nums">
               {summaryStats.locked}
             </span>
-            <span className="text-[10px] text-purple-700">Sealed by Coordinator</span>
+            <span className="text-[11px] text-purple-700">Sealed by Coordinator</span>
           </div>
         </div>
 
-        {/* IGNOU 5-Point Scale Reference Pill Banner */}
-        <div className="mt-4 p-3 bg-zinc-50 border border-zinc-200/70 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-1.5 text-zinc-700 font-semibold">
-            <Info className="w-4 h-4 text-indigo-600 shrink-0" />
-            <span>IGNOU 5-Point Grading Master:</span>
+        {/* IGNOU 5-Point Scale Reference Line */}
+        <div className="mt-4 pt-3 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-600">
+          <span className="font-semibold text-zinc-800">IGNOU 5-Point Grading Master</span>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono tabular-nums">
+            <span className="text-emerald-800">
+              <strong>A</strong> 80–100% Excellent
+            </span>
+            <span className="text-zinc-300" aria-hidden="true">·</span>
+            <span className="text-blue-800">
+              <strong>B</strong> 60–79.9% Very Good
+            </span>
+            <span className="text-zinc-300" aria-hidden="true">·</span>
+            <span className="text-amber-800">
+              <strong>C</strong> 50–59.9% Good
+            </span>
+            <span className="text-zinc-300" aria-hidden="true">·</span>
+            <span className="text-orange-800">
+              <strong>D</strong> 40–49.9% Satisfactory
+            </span>
+            <span className="text-zinc-300" aria-hidden="true">·</span>
+            <span className="text-rose-800">
+              <strong>E</strong> 0–39.9% Unsatisfactory
+            </span>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px]">
-            <span className="px-2 py-0.5 bg-emerald-100 text-emerald-900 border border-emerald-300 rounded font-medium">
-              <strong>A</strong> (80-100%): Excellent
-            </span>
-            <span className="px-2 py-0.5 bg-blue-100 text-blue-900 border border-blue-300 rounded font-medium">
-              <strong>B</strong> (60-79.9%): Very Good
-            </span>
-            <span className="px-2 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded font-medium">
-              <strong>C</strong> (50-59.9%): Good
-            </span>
-            <span className="px-2 py-0.5 bg-orange-100 text-orange-900 border border-orange-300 rounded font-medium">
-              <strong>D</strong> (40-49.9%): Satisfactory
-            </span>
-            <span className="px-2 py-0.5 bg-rose-100 text-rose-900 border border-rose-300 rounded font-medium">
-              <strong>E</strong> (0-39.9%): Unsatisfactory / Failed
-            </span>
+        </div>
+      </div>
+
+      {/* Interactive 4-Step Evaluation Process Bar */}
+      <div className="bg-white border border-zinc-200 rounded-2xl p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3.5 border-b border-zinc-100">
+          <div>
+            <h3 className="text-sm font-bold text-zinc-900">
+              Evaluation Process Workflow
+            </h3>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Select a stage below to filter the ledger and move scripts from allotment through marks entry and official award sheets.
+            </p>
           </div>
+          {onNavigateToSedAwardSheets && (
+            <button
+              type="button"
+              onClick={onNavigateToSedAwardSheets}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
+            >
+              <Award className="w-3.5 h-3.5 text-amber-300" />
+              <span>Open Stage 3: SED Award Sheets</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-3.5">
+          {/* Step 1: Allot Scripts */}
+          <button
+            type="button"
+            onClick={() => handleWorkflowStepClick(1)}
+            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+              activeWorkflowStep === 1
+                ? 'bg-indigo-950 text-white border-indigo-950'
+                : 'bg-zinc-50/80 hover:bg-zinc-100/90 text-zinc-900 border-zinc-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`text-xs font-bold ${
+                  activeWorkflowStep === 1 ? 'text-amber-300' : 'text-indigo-700'
+                }`}
+              >
+                01. Allot Scripts
+              </span>
+              <span
+                className={`font-mono tabular-nums text-xs font-bold ${
+                  activeWorkflowStep === 1 ? 'text-white' : 'text-amber-700'
+                }`}
+              >
+                {summaryStats.pendingAllotment} pending
+              </span>
+            </div>
+            <p
+              className={`text-[11px] mt-1.5 leading-relaxed ${
+                activeWorkflowStep === 1 ? 'text-indigo-100' : 'text-zinc-600'
+              }`}
+            >
+              Filter unallotted scripts and assign an Academic Counsellor per row or in batch.
+            </p>
+          </button>
+
+          {/* Step 2: Enter Marks */}
+          <button
+            type="button"
+            onClick={() => handleWorkflowStepClick(2)}
+            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+              activeWorkflowStep === 2
+                ? 'bg-indigo-950 text-white border-indigo-950'
+                : 'bg-zinc-50/80 hover:bg-zinc-100/90 text-zinc-900 border-zinc-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`text-xs font-bold ${
+                  activeWorkflowStep === 2 ? 'text-amber-300' : 'text-indigo-700'
+                }`}
+              >
+                02. Enter Marks
+              </span>
+              <span
+                className={`font-mono tabular-nums text-xs font-bold ${
+                  activeWorkflowStep === 2 ? 'text-white' : 'text-blue-700'
+                }`}
+              >
+                {summaryStats.allotted} allotted
+              </span>
+            </div>
+            <p
+              className={`text-[11px] mt-1.5 leading-relaxed ${
+                activeWorkflowStep === 2 ? 'text-indigo-100' : 'text-zinc-600'
+              }`}
+            >
+              Record 0–100 marks for allotted scripts; IGNOU grades A–E calculate automatically.
+            </p>
+          </button>
+
+          {/* Step 3: Lock & Verify */}
+          <button
+            type="button"
+            onClick={() => handleWorkflowStepClick(3)}
+            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+              activeWorkflowStep === 3
+                ? 'bg-indigo-950 text-white border-indigo-950'
+                : 'bg-zinc-50/80 hover:bg-zinc-100/90 text-zinc-900 border-zinc-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`text-xs font-bold ${
+                  activeWorkflowStep === 3 ? 'text-amber-300' : 'text-indigo-700'
+                }`}
+              >
+                03. Lock & Verify
+              </span>
+              <span
+                className={`font-mono tabular-nums text-xs font-bold ${
+                  activeWorkflowStep === 3 ? 'text-white' : 'text-emerald-700'
+                }`}
+              >
+                {summaryStats.evaluated} ready
+              </span>
+            </div>
+            <p
+              className={`text-[11px] mt-1.5 leading-relaxed ${
+                activeWorkflowStep === 3 ? 'text-indigo-100' : 'text-zinc-600'
+              }`}
+            >
+              Review evaluated scripts, seal marks with Coordinator PIN, and push updates to Sheets.
+            </p>
+          </button>
+
+          {/* Step 4: Official Award Sheets */}
+          <button
+            type="button"
+            onClick={() => handleWorkflowStepClick(4)}
+            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+              activeWorkflowStep === 4
+                ? 'bg-indigo-950 text-white border-indigo-950'
+                : 'bg-zinc-50/80 hover:bg-zinc-100/90 text-zinc-900 border-zinc-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`text-xs font-bold ${
+                  activeWorkflowStep === 4 ? 'text-amber-300' : 'text-indigo-700'
+                }`}
+              >
+                04. Award Sheets
+              </span>
+              <span
+                className={`font-mono tabular-nums text-xs font-bold ${
+                  activeWorkflowStep === 4 ? 'text-white' : 'text-purple-700'
+                }`}
+              >
+                {summaryStats.locked} locked
+              </span>
+            </div>
+            <p
+              className={`text-[11px] mt-1.5 leading-relaxed ${
+                activeWorkflowStep === 4 ? 'text-indigo-100' : 'text-zinc-600'
+              }`}
+            >
+              Print the scoped Course Award List here or generate 3-Part SED Gazette Sheets.
+            </p>
+          </button>
         </div>
       </div>
 
@@ -688,27 +1385,69 @@ export const CourseEvaluationMaster: React.FC = () => {
       )}
 
       {/* Search & Filter Toolbar */}
-      <div className="bg-white border border-zinc-200 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
+      <div className="bg-white border border-zinc-200 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {/* Search */}
-          <div className="relative flex-1 min-w-[200px]">
+          <div className="relative flex-1 min-w-[210px]">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               type="text"
               placeholder="Search Enrollment, Name, SUB Key, Token..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-800 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full pl-9 pr-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-800 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 min-h-[40px]"
             />
           </div>
 
-          {/* Course Filter */}
-          <div className="flex items-center gap-1 bg-zinc-50 border border-zinc-200 px-2.5 py-1.5 rounded-xl text-xs">
-            <span className="text-zinc-500 font-medium">Course:</span>
+          {/* Programme Filter */}
+          <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-3 py-2 rounded-xl text-xs min-h-[40px]">
+            <GraduationCap className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="text-zinc-500 font-medium whitespace-nowrap">Programme:</span>
             <select
+              id="eval-master-programme-filter"
+              value={selectedProgrammeFilter}
+              onChange={(e) => setSelectedProgrammeFilter(e.target.value)}
+              className="bg-transparent font-bold text-zinc-800 focus:outline-none cursor-pointer max-w-[190px]"
+            >
+              <option value="ALL">All Programmes ({distinctProgrammes.length})</option>
+              {distinctProgrammes.map((p) => (
+                <option key={p.code} value={p.code}>
+                  {p.code} ({p.count})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Academic Counsellor Allotment Filter */}
+          <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-3 py-2 rounded-xl text-xs min-h-[40px]">
+            <UserCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="text-zinc-500 font-medium whitespace-nowrap">Counsellor:</span>
+            <select
+              id="eval-master-counsellor-filter"
+              value={selectedEvaluatorFilter}
+              onChange={(e) => setSelectedEvaluatorFilter(e.target.value)}
+              className="bg-transparent font-bold text-zinc-800 focus:outline-none cursor-pointer max-w-[230px]"
+            >
+              <option value="ALL">All Counsellors</option>
+              <option value="UNALLOTTED">
+                Unallotted Scripts ({counsellorFilterOptions.unallottedCount})
+              </option>
+              {counsellorFilterOptions.items.map((ev) => (
+                <option key={ev.key} value={ev.key}>
+                  {ev.label} ({ev.count})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Cascading Course Filter */}
+          <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-3 py-2 rounded-xl text-xs min-h-[40px]">
+            <span className="text-zinc-500 font-medium whitespace-nowrap">Course:</span>
+            <select
+              id="eval-master-course-filter"
               value={selectedCourseFilter}
               onChange={(e) => setSelectedCourseFilter(e.target.value)}
-              className="bg-transparent font-bold text-zinc-800 focus:outline-none cursor-pointer"
+              className="bg-transparent font-bold text-zinc-800 focus:outline-none cursor-pointer max-w-[170px]"
             >
               <option value="ALL">All Courses ({distinctCourses.length})</option>
               {distinctCourses.map((c) => (
@@ -720,8 +1459,8 @@ export const CourseEvaluationMaster: React.FC = () => {
           </div>
 
           {/* Status Filter */}
-          <div className="flex items-center gap-1 bg-zinc-50 border border-zinc-200 px-2.5 py-1.5 rounded-xl text-xs">
-            <span className="text-zinc-500 font-medium">Status:</span>
+          <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-3 py-2 rounded-xl text-xs min-h-[40px]">
+            <span className="text-zinc-500 font-medium whitespace-nowrap">Status:</span>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
@@ -736,8 +1475,8 @@ export const CourseEvaluationMaster: React.FC = () => {
           </div>
 
           {/* Lock Filter */}
-          <div className="flex items-center gap-1 bg-zinc-50 border border-zinc-200 px-2.5 py-1.5 rounded-xl text-xs">
-            <span className="text-zinc-500 font-medium">Seal:</span>
+          <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-3 py-2 rounded-xl text-xs min-h-[40px]">
+            <span className="text-zinc-500 font-medium whitespace-nowrap">Seal:</span>
             <select
               value={lockFilter}
               onChange={(e) => setLockFilter(e.target.value)}
@@ -748,31 +1487,58 @@ export const CourseEvaluationMaster: React.FC = () => {
               <option value="UNLOCKED">Editable / Unlocked Only</option>
             </select>
           </div>
-
-          {/* Admin Override: Bypass course eligibility filter */}
-          {isAdmin && (
-            <label className="flex items-center gap-1.5 bg-amber-50 border border-amber-200 px-2.5 py-1.5 rounded-xl text-xs text-amber-900 font-medium cursor-pointer select-none hover:bg-amber-100 transition">
-              <input
-                type="checkbox"
-                checked={bypassCourseFilter}
-                onChange={(e) => setBypassCourseFilter(e.target.checked)}
-                className="rounded border-amber-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
-              />
-              <span>Show All Evaluators (Bypass course filter)</span>
-            </label>
-          )}
         </div>
 
-        <div className="text-xs text-zinc-500 font-mono">
-          Showing <strong>{filteredRecords.length}</strong> of {filteredLedger.length} ledger rows
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-zinc-100 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Admin Override: Bypass course eligibility filter */}
+            {isAdmin && (
+              <label className="flex items-center gap-1.5 text-xs text-zinc-600 font-medium cursor-pointer select-none hover:text-zinc-900 transition">
+                <input
+                  type="checkbox"
+                  checked={bypassCourseFilter}
+                  onChange={(e) => setBypassCourseFilter(e.target.checked)}
+                  className="rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span>Show All Evaluators (Bypass course filter)</span>
+              </label>
+            )}
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Clear All Filters</span>
+              </button>
+            )}
+          </div>
+
+          <div className="text-xs text-zinc-500 font-mono tabular-nums">
+            Showing <strong className="text-zinc-900">{filteredRecords.length}</strong> of{' '}
+            {filteredLedger.length} ledger rows
+          </div>
         </div>
       </div>
 
       {/* Mobile Card View (screens < 768px) */}
       <div className="block md:hidden space-y-3">
         {filteredRecords.length === 0 ? (
-          <div className="p-8 text-center bg-white rounded-xl border border-zinc-200 text-zinc-400 text-xs">
-            No evaluation ledger records found in {currentSession}.
+          <div className="p-8 text-center bg-white rounded-xl border border-zinc-200 text-zinc-500 text-xs space-y-2.5">
+            <p className="font-semibold text-zinc-800">
+              No evaluation ledger records match your current selection in {currentSession}.
+            </p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Clear All Filters</span>
+              </button>
+            )}
           </div>
         ) : (
           filteredRecords.map((record: any) => {
@@ -1012,12 +1778,24 @@ export const CourseEvaluationMaster: React.FC = () => {
               {filteredRecords.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-zinc-500">
-                    <div className="max-w-xs mx-auto space-y-2">
+                    <div className="max-w-sm mx-auto space-y-2.5">
                       <Layers className="w-8 h-8 text-zinc-300 mx-auto" />
                       <p className="font-semibold text-zinc-700">No evaluation ledger records found</p>
-                      <p className="text-[11px] text-zinc-400">
-                        Try clearing search filters or register students via Module A Intake Desk to automatically unpack course scripts.
+                      <p className="text-[11px] text-zinc-500">
+                        {hasActiveFilters
+                          ? 'No scripts match the active Programme, Academic Counsellor, Course, or Status filters.'
+                          : 'Register students via Stage 1 Intake Desk to automatically unpack course scripts.'}
                       </p>
+                      {hasActiveFilters && (
+                        <button
+                          type="button"
+                          onClick={resetAllFilters}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Clear All Filters</span>
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1300,26 +2078,65 @@ export const CourseEvaluationMaster: React.FC = () => {
         </div>
       </div>
 
-      {/* Printable Award Sheet Modal */}
+      {/* Printable Award Sheet Modal (Scoped by Programme, Academic Counsellor, and Course) */}
       {isPrintModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl space-y-6 my-8 print:m-0 print:p-0 print:shadow-none">
+          <div className="bg-white rounded-2xl max-w-5xl w-full p-6 shadow-2xl space-y-6 my-8 print:m-0 print:p-0 print:shadow-none">
             {/* Modal Controls (Hidden in Print) */}
-            <div className="flex items-center justify-between border-b border-zinc-200 pb-4 print:hidden">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-zinc-200 pb-4 print:hidden">
               <div className="flex items-center gap-2">
-                <BookOpen className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-base font-bold text-zinc-900">
-                  Print Official IGNOU Course Award List
-                </h3>
+                <BookOpen className="w-5 h-5 text-indigo-600 shrink-0" />
+                <div>
+                  <h3 className="text-base font-bold text-zinc-900">
+                    Print Official IGNOU Course Award List
+                  </h3>
+                  <p className="text-[11px] text-zinc-500 font-mono tabular-nums">
+                    {printModalRecords.length} script(s) matching selected scope
+                  </p>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Modal Programme Selector */}
+                <select
+                  value={printProgrammeFilter}
+                  onChange={(e) => setPrintProgrammeFilter(e.target.value)}
+                  className="px-2.5 py-1.5 bg-zinc-100 border border-zinc-300 rounded-lg text-xs font-bold text-zinc-800 cursor-pointer"
+                  title="Filter Award Sheet by Programme"
+                >
+                  <option value="ALL">All Programmes</option>
+                  {distinctProgrammes.map((p) => (
+                    <option key={p.code} value={p.code}>
+                      Prog: {p.code}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Modal Academic Counsellor Selector */}
+                <select
+                  value={printEvaluatorFilter}
+                  onChange={(e) => setPrintEvaluatorFilter(e.target.value)}
+                  className="px-2.5 py-1.5 bg-zinc-100 border border-zinc-300 rounded-lg text-xs font-bold text-zinc-800 cursor-pointer max-w-[200px]"
+                  title="Filter Award Sheet by Academic Counsellor"
+                >
+                  <option value="ALL">All Counsellors</option>
+                  <option value="UNALLOTTED">Unallotted Only</option>
+                  {printModalCounsellorOptions.map((ev) => (
+                    <option key={ev.key} value={ev.key}>
+                      {ev.label}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Modal Course Selector */}
                 <select
                   value={printCourseCode}
                   onChange={(e) => setPrintCourseCode(e.target.value)}
-                  className="px-3 py-1.5 bg-zinc-100 border border-zinc-300 rounded-lg text-xs font-bold"
+                  className="px-2.5 py-1.5 bg-zinc-100 border border-zinc-300 rounded-lg text-xs font-bold text-zinc-800 cursor-pointer"
+                  title="Filter Award Sheet by Course"
                 >
-                  {distinctCourses.map((c) => (
+                  <option value="ALL">All Courses ({printModalCourses.length})</option>
+                  {printModalCourses.map((c) => (
                     <option key={c} value={c}>
                       Course: {c}
                     </option>
@@ -1327,16 +2144,33 @@ export const CourseEvaluationMaster: React.FC = () => {
                 </select>
 
                 <button
+                  type="button"
                   onClick={() => window.print()}
-                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                  disabled={printModalRecords.length === 0}
+                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print Sheet</span>
                 </button>
 
+                {onNavigateToSedAwardSheets && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPrintModalOpen(false);
+                      onNavigateToSedAwardSheets();
+                    }}
+                    className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Award className="w-3.5 h-3.5 text-amber-300" />
+                    <span>3-Part SED Sheet</span>
+                  </button>
+                )}
+
                 <button
+                  type="button"
                   onClick={() => setIsPrintModalOpen(false)}
-                  className="px-3 py-1.5 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 rounded-lg text-xs font-bold transition cursor-pointer"
+                  className="px-3 py-1.5 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 rounded-lg text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
                 >
                   Close
                 </button>
@@ -1351,17 +2185,25 @@ export const CourseEvaluationMaster: React.FC = () => {
                   INDIRA GANDHI NATIONAL OPEN UNIVERSITY
                 </h1>
                 <p className="text-xs font-bold text-zinc-800">
-                  STUDY CENTRE SC-2033 • EVALUATION & EXAMINATION CELL
+                  STUDY CENTRE SC-2033 · EVALUATION & EXAMINATION CELL
                 </p>
                 <p className="text-[11px] text-zinc-600">
                   OFFICIAL ASSIGNMENT EVALUATION MASTER & MARKS AWARD SHEET
                 </p>
-                <div className="flex justify-center gap-4 text-xs font-mono font-bold text-zinc-900 mt-2">
+                <div className="flex flex-wrap justify-center gap-x-3 gap-y-1 text-xs font-mono font-bold text-zinc-900 mt-2">
                   <span>SESSION: {currentSession.toUpperCase()}</span>
-                  <span>•</span>
-                  <span>COURSE CODE: {printCourseCode || 'ALL COURSES'}</span>
-                  <span>•</span>
-                  <span>CENTRE CODE: SC-2033</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    PROGRAMME: {printProgrammeFilter === 'ALL' ? 'ALL PROGRAMMES' : printProgrammeFilter}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    COURSE: {printCourseCode === 'ALL' ? 'ALL COURSES' : printCourseCode}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>COUNSELLOR: {printModalCounsellorDisplay}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>CENTRE: SC-2033</span>
                 </div>
               </div>
 
@@ -1370,45 +2212,74 @@ export const CourseEvaluationMaster: React.FC = () => {
                 <thead>
                   <tr className="bg-zinc-100 border-b border-zinc-800 text-[10px] font-bold uppercase">
                     <th className="border border-zinc-800 p-2 w-10 text-center">S.No</th>
-                    <th className="border border-zinc-800 p-2">Deterministic Primary Key</th>
                     <th className="border border-zinc-800 p-2">Enrollment No</th>
                     <th className="border border-zinc-800 p-2">Candidate Name</th>
+                    <th className="border border-zinc-800 p-2">Programme / Course</th>
                     <th className="border border-zinc-800 p-2 text-center w-24">Marks (100)</th>
-                    <th className="border border-zinc-800 p-2 text-center w-20">Grade</th>
-                    <th className="border border-zinc-800 p-2">Evaluator</th>
+                    <th className="border border-zinc-800 p-2 text-center w-16">Grade</th>
+                    <th className="border border-zinc-800 p-2">Academic Counsellor</th>
                     <th className="border border-zinc-800 p-2 text-center w-24">Lock Status</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {sessionCourseEvaluations
-                    .filter((r) => !printCourseCode || r.courseCode === printCourseCode)
-                    .map((row, idx) => (
-                      <tr key={`${row.id}-${idx}`} className="border-b border-zinc-300">
-                        <td className="border border-zinc-400 p-2 text-center font-mono">{idx + 1}</td>
-                        <td className="border border-zinc-400 p-2 font-mono text-[11px]">{row.submissionKey}</td>
-                        <td className="border border-zinc-400 p-2 font-mono font-bold">{row.enrollmentNo}</td>
-                        <td className="border border-zinc-400 p-2 font-semibold">{row.studentName}</td>
-                        <td className="border border-zinc-400 p-2 text-center font-mono font-bold text-sm">
-                          {row.marks !== null ? row.marks : 'AB'}
-                        </td>
-                        <td className="border border-zinc-400 p-2 text-center font-bold">
-                          {row.grade}
-                        </td>
-                        <td className="border border-zinc-400 p-2 text-[11px]">
-                          {row.evaluatorName || 'Pending'}
-                        </td>
-                        <td className="border border-zinc-400 p-2 text-center text-[10px] font-bold">
-                          {row.isLocked ? 'VERIFIED' : 'DRAFT'}
-                        </td>
-                      </tr>
-                    ))}
+                  {printModalRecords.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="border border-zinc-400 p-6 text-center text-zinc-500">
+                        No evaluation scripts match the selected Programme, Academic Counsellor, and Course scope.
+                      </td>
+                    </tr>
+                  ) : (
+                    printModalRecords.map((row: any, idx: number) => {
+                      const rowMarks = getRecordNumericMarks(row);
+                      const rowGrade = calculateIGNOUGrade(rowMarks).grade;
+                      const rowProg = getRecordProgramme(row) || '—';
+                      const rowCourse = getRecordCourseCode(row) || '—';
+                      const rowEval = resolveRecordEvaluator(row).label;
+                      const rowLocked = getRecordIsLocked(row);
+                      const rowEnr = row.Enrollment_No || row.enrollmentNo || row['Enrollment No'] || '—';
+                      const rowName = row.Candidate_Name || row.candidateName || row.studentName || '—';
+
+                      return (
+                        <tr key={`${row.id || row.Sub_ID || idx}-${idx}`} className="border-b border-zinc-300">
+                          <td className="border border-zinc-400 p-2 text-center font-mono tabular-nums">
+                            {idx + 1}
+                          </td>
+                          <td className="border border-zinc-400 p-2 font-mono font-bold tabular-nums">
+                            {rowEnr}
+                          </td>
+                          <td className="border border-zinc-400 p-2 font-semibold">{rowName}</td>
+                          <td className="border border-zinc-400 p-2 font-mono text-[11px]">
+                            {rowProg} · <strong>{rowCourse}</strong>
+                          </td>
+                          <td className="border border-zinc-400 p-2 text-center font-mono font-bold text-sm tabular-nums">
+                            {rowMarks !== null ? rowMarks : 'AB'}
+                          </td>
+                          <td className="border border-zinc-400 p-2 text-center font-bold">
+                            {rowMarks !== null ? rowGrade : '—'}
+                          </td>
+                          <td className="border border-zinc-400 p-2 text-[11px]">
+                            {rowEval}
+                          </td>
+                          <td className="border border-zinc-400 p-2 text-center text-[10px] font-bold">
+                            {rowLocked ? 'VERIFIED' : 'DRAFT'}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
 
               {/* Institutional Sign-off Block */}
               <div className="grid grid-cols-2 gap-8 pt-8 text-xs">
                 <div className="text-center space-y-8">
-                  <div className="h-10"></div>
+                  <div className="h-10 flex items-center justify-center">
+                    {printEvaluatorFilter !== 'ALL' && printEvaluatorFilter !== 'UNALLOTTED' && (
+                      <span className="font-medium text-zinc-700 text-xs">
+                        {printModalCounsellorDisplay}
+                      </span>
+                    )}
+                  </div>
                   <div className="border-t border-zinc-700 pt-1 font-bold">
                     Signature & Seal of Academic Counsellor
                   </div>
