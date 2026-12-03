@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { CoursePacket } from '../types';
+import { CoursePacket, REALLOTMENT_REASONS, ReallotmentReason } from '../types';
 import { formatDate, isPracticalCourse, isDualComponentCourse } from '../utils/helpers';
 import {
   Layers,
@@ -27,8 +27,10 @@ import {
   GraduationCap,
   BookOpen,
   RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import { PacketDispatchSlipModal, ScriptEntry } from './PacketDispatchSlipModal';
+import { ReallotEvaluatorModal } from './ReallotEvaluatorModal';
 import { normalizeSessionName } from '../services/sheetsService';
 import {
   downloadPacketDispatchSlipPDF,
@@ -84,6 +86,11 @@ export const CourseLedgerView: React.FC = () => {
   const [editExpectedReturnDate, setEditExpectedReturnDate] = useState('');
   const [editPacketNotes, setEditPacketNotes] = useState('');
   const [editPacketStatus, setEditPacketStatus] = useState<CoursePacket['status']>('Formed');
+  const [editReallotReason, setEditReallotReason] = useState<ReallotmentReason>('Academic Counsellor Unavailable');
+  const [editReallotNote, setEditReallotNote] = useState('');
+
+  // Re-allot Packet Modal State (Full or Partial Transfer)
+  const [reallotPacket, setReallotPacket] = useState<CoursePacket | null>(null);
 
   // Delete Packet Confirmation Modal State
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -534,6 +541,8 @@ export const CourseLedgerView: React.FC = () => {
         setEditExpectedReturnDate(pkt.expectedReturnDate || '');
         setEditPacketNotes(pkt.notes || '');
         setEditPacketStatus(pkt.status);
+        setEditReallotReason('Academic Counsellor Unavailable');
+        setEditReallotNote('');
         setIsEditModalOpen(true);
       },
       'Personal PIN or Master Passphrase verification required to modify evaluator packet allotment.'
@@ -550,6 +559,14 @@ export const CourseLedgerView: React.FC = () => {
 
     if (editScriptCount <= 0 || editScriptCount > maxAllowed) {
       showToast(`Invalid script count. Maximum available for this course is ${maxAllowed}.`, 'error');
+      return;
+    }
+
+    const isEvaluatorChanged = Boolean(
+      editingPacket.evaluatorId && editEvaluatorId && editingPacket.evaluatorId !== editEvaluatorId
+    );
+    if (isEvaluatorChanged && editReallotReason === 'Other' && !editReallotNote.trim()) {
+      showToast('Please enter a custom note explaining the re-allotment reason.', 'error');
       return;
     }
 
@@ -575,12 +592,30 @@ export const CourseLedgerView: React.FC = () => {
       returnedDate: editPacketStatus === 'Evaluated' ? (editingPacket.returnedDate || new Date().toISOString().split('T')[0]) : null,
     };
 
-    updatePacket(editingPacket.id, updates);
+    updatePacket(
+      editingPacket.id,
+      updates,
+      isEvaluatorChanged
+        ? {
+            reason: editReallotReason,
+            customNote: editReallotNote.trim() || undefined,
+            allowLockedOverride: isAdmin,
+            source: 'Course Packets Ledger',
+            packetNumber: editingPacket.packetNumber,
+            isReallotment: true,
+          }
+        : undefined
+    );
     const updatedPktObj: CoursePacket = { ...editingPacket, ...updates };
 
     const updatedEv = evaluators.find((e) => e.id === editEvaluatorId);
     if (updatedEv) {
-      showToast(`Packet ${editingPacket.packetNumber} updated & allotted to ${updatedEv.evaluatorName || updatedEv.name} in Evaluation Master.`, 'success');
+      showToast(
+        isEvaluatorChanged
+          ? `Packet ${editingPacket.packetNumber} re-allotted to ${updatedEv.evaluatorName || updatedEv.name} (${editReallotReason}).`
+          : `Packet ${editingPacket.packetNumber} updated & allotted to ${updatedEv.evaluatorName || updatedEv.name} in Evaluation Master.`,
+        'success'
+      );
     } else {
       showToast(`Packet ${editingPacket.packetNumber} updated successfully.`, 'success');
     }
@@ -1177,26 +1212,39 @@ export const CourseLedgerView: React.FC = () => {
                         </button>
                       </div>
 
-                      {isAdmin && (
-                        <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1">
+                        {pkt.evaluatorId && (
                           <button
                             type="button"
-                            onClick={() => handleOpenEditModal(pkt)}
-                            className="p-1.5 bg-white hover:bg-amber-50 text-zinc-600 hover:text-amber-800 border border-zinc-300 hover:border-amber-300 rounded-lg transition shadow-2xs cursor-pointer"
-                            title="Edit / Modify Packet Details"
+                            onClick={() => setReallotPacket(pkt)}
+                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg text-[11px] font-bold transition inline-flex items-center gap-1 shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
+                            title="Re-allot full or partial packet to a replacement Academic Counsellor"
                           >
-                            <Pencil className="w-3.5 h-3.5" />
+                            <RefreshCw className="w-3 h-3 text-amber-700 shrink-0" />
+                            <span>Re-allot</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenDeleteModal(pkt)}
-                            className="p-1.5 bg-white hover:bg-rose-50 text-zinc-600 hover:text-rose-800 border border-zinc-300 hover:border-rose-300 rounded-lg transition shadow-2xs cursor-pointer"
-                            title="Delete Packet & Return Scripts to Pool"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
+                        )}
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditModal(pkt)}
+                              className="p-1.5 bg-white hover:bg-amber-50 text-zinc-600 hover:text-amber-800 border border-zinc-300 hover:border-amber-300 rounded-lg transition shadow-2xs cursor-pointer"
+                              title="Edit / Modify Packet Details"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDeleteModal(pkt)}
+                              className="p-1.5 bg-white hover:bg-rose-50 text-zinc-600 hover:text-rose-800 border border-zinc-300 hover:border-rose-300 rounded-lg transition shadow-2xs cursor-pointer"
+                              title="Delete Packet & Return Scripts to Pool"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     {isAdmin && (
@@ -1553,6 +1601,50 @@ export const CourseLedgerView: React.FC = () => {
                 </select>
               </div>
 
+              {/* Conditional Re-allotment Reason & Audit Note when changing assigned counsellor */}
+              {editingPacket.evaluatorId && editEvaluatorId && editingPacket.evaluatorId !== editEvaluatorId && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-amber-900 font-bold text-[11px]">
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    <span>Counsellor Re-allotment Detected — Audit Reason Required</span>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-zinc-700 mb-1">
+                      Reason for Re-allotment <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={editReallotReason}
+                      onChange={(e) => setEditReallotReason(e.target.value as ReallotmentReason)}
+                      className="w-full px-3 py-2 border border-amber-300 rounded-lg bg-white text-zinc-900 focus:ring-2 focus:ring-amber-500 focus:outline-hidden"
+                      required
+                    >
+                      {REALLOTMENT_REASONS.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-zinc-700 mb-1">
+                      Additional Note {editReallotReason === 'Other' ? <span className="text-rose-500">*</span> : <span className="text-zinc-400 font-normal">(Optional)</span>}
+                    </label>
+                    <input
+                      type="text"
+                      value={editReallotNote}
+                      onChange={(e) => setEditReallotNote(e.target.value)}
+                      placeholder={
+                        editReallotReason === 'Other'
+                          ? 'Specify reason for transferring this packet...'
+                          : 'Optional remarks for Status History & Audit Trail...'
+                      }
+                      required={editReallotReason === 'Other'}
+                      className="w-full px-3 py-2 border border-amber-300 rounded-lg bg-white text-zinc-900 focus:ring-2 focus:ring-amber-500 focus:outline-hidden"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Script Count with validation */}
               <div>
                 {(() => {
@@ -1736,6 +1828,22 @@ export const CourseLedgerView: React.FC = () => {
         packet={selectedPacketForSlip}
         evaluator={selectedPacketForSlip ? getEvaluatorInfo(selectedPacketForSlip.evaluatorId) : null}
         scripts={slipScripts}
+      />
+
+      {/* Unified Packet Re-allotment Modal (Full or Partial Split) */}
+      <ReallotEvaluatorModal
+        isOpen={Boolean(reallotPacket)}
+        onClose={() => setReallotPacket(null)}
+        mode="packet"
+        source="Course Packets Ledger"
+        targetPacket={reallotPacket}
+        onSuccess={({ openDispatchSlip, updatedPacket }) => {
+          if (openDispatchSlip && updatedPacket) {
+            setSelectedPacketForSlip(updatedPacket);
+            setSlipScripts(getCourseScripts(updatedPacket.courseCode, updatedPacket));
+            setIsDispatchSlipOpen(true);
+          }
+        }}
       />
     </div>
   );

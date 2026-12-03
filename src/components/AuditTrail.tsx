@@ -59,6 +59,7 @@ const ACTION_ICONS: Partial<Record<AuditActionType, React.ElementType>> = {
   MARKS_LOCKED: Lock,
   MARKS_UNLOCKED: Unlock,
   EVALUATOR_ALLOTTED: UserCheck,
+  EVALUATOR_REALLOTTED: RefreshCw,
   DATA_RECONCILED: RefreshCw,
   PACKET_CREATED: Layers,
   PACKET_UPDATED: Layers,

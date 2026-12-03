@@ -5,6 +5,7 @@ import { calculateIGNOUGrade, formatDate, areCourseCodesEqual } from '../utils/h
 import { SCRIPT_URL } from '../services/sheetsService';
 import { CoordinatorPinChallengeModal } from './CoordinatorPinChallengeModal';
 import { StatusHistoryModal } from './StatusHistoryModal';
+import { ReallotEvaluatorModal, ReallotModalMode } from './ReallotEvaluatorModal';
 import {
   Layers,
   Award,
@@ -90,6 +91,19 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
 
   // Status History Modal State
   const [historyTargetRecord, setHistoryTargetRecord] = useState<CourseEvaluationRecord | null>(null);
+
+  // Re-allot / Transfer Academic Counsellor Modal State
+  const [reallotModal, setReallotModal] = useState<{
+    isOpen: boolean;
+    mode: ReallotModalMode;
+    targetRecords: CourseEvaluationRecord[];
+    initialTargetEvaluatorId?: string;
+    initialSourceEvaluatorKey?: string;
+  }>({
+    isOpen: false,
+    mode: 'scripts',
+    targetRecords: [],
+  });
 
   // Coordinator PIN Challenge Modal State for RBAC
   const [pinChallenge, setPinChallenge] = useState<{
@@ -768,11 +782,29 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
   };
 
   // Evaluator allotment handler protected by operational PIN
+  // Intercepts re-allotment of already-allotted scripts so unavailability reason is captured in audit history
   const handleAllotEvaluator = (
     row: any,
     e: React.ChangeEvent<HTMLSelectElement>
   ) => {
     const selectedEvaluator = e.target.value;
+    const currentResolved = resolveRecordEvaluator(row);
+
+    if (
+      !currentResolved.isUnallotted &&
+      selectedEvaluator &&
+      selectedEvaluator !== 'Unallotted' &&
+      selectedEvaluator !== currentResolved.label
+    ) {
+      setReallotModal({
+        isOpen: true,
+        mode: 'scripts',
+        targetRecords: [row as CourseEvaluationRecord],
+        initialTargetEvaluatorId: selectedEvaluator,
+      });
+      return;
+    }
+
     requireEditingAuth(
       'Allot Academic Counsellor',
       () => executeAllotEvaluator(row, selectedEvaluator),
@@ -993,6 +1025,26 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
             >
               <Upload className={`w-3.5 h-3.5 ${isPushingSheets ? 'animate-pulse text-indigo-600' : 'text-indigo-700'}`} />
               <span>{isPushingSheets ? 'Pushing to Sheets...' : 'Push to Sheets'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setReallotModal({
+                  isOpen: true,
+                  mode: 'counsellor-bulk',
+                  targetRecords: [],
+                  initialSourceEvaluatorKey:
+                    selectedEvaluatorFilter !== 'ALL' && selectedEvaluatorFilter !== 'UNALLOTTED'
+                      ? selectedEvaluatorFilter
+                      : '',
+                })
+              }
+              className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs whitespace-nowrap shrink-0 min-h-[38px]"
+              title="Re-allot scripts from an unavailable Academic Counsellor to a replacement counsellor"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-amber-700" />
+              <span>Re-allot / Transfer Counsellor</span>
             </button>
 
             <button
@@ -1338,11 +1390,34 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
               </select>
               <button
                 onClick={handleBatchAllot}
-                className="px-2.5 py-1 bg-indigo-500 hover:bg-indigo-400 text-white rounded-lg text-xs font-bold transition cursor-pointer"
+                className="px-2.5 py-1 bg-indigo-500 hover:bg-indigo-400 text-white rounded-lg text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
               >
                 Allot
               </button>
             </div>
+
+            {/* Batch Re-allot Selected (with unavailability reason & audit trail) */}
+            <button
+              type="button"
+              onClick={() => {
+                const selectedSet = new Set(selectedIds);
+                const matchedRows = filteredLedger.filter((r: any) =>
+                  selectedSet.has((r.Sub_ID || r.subId || r.id) as string)
+                ) as CourseEvaluationRecord[];
+                if (matchedRows.length === 0) return;
+                setReallotModal({
+                  isOpen: true,
+                  mode: 'scripts',
+                  targetRecords: matchedRows,
+                  initialTargetEvaluatorId: batchEvaluatorId || '',
+                });
+              }}
+              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              title="Re-allot selected scripts to a replacement Academic Counsellor with reason logging"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Re-allot Selected</span>
+            </button>
 
             {/* Batch Lock */}
             <button
@@ -1609,10 +1684,34 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
                 </div>
 
                 {/* Evaluator Allotment */}
-                <div className="space-y-1">
-                  <label className="text-[11px] font-semibold text-zinc-600 block">
-                    Academic Counsellor Allotment:
-                  </label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-semibold text-zinc-600 block">
+                      Academic Counsellor Allotment:
+                    </label>
+                    {((!isLocked && activeEvaluatorDisplay && activeEvaluatorDisplay !== 'Unallotted') ||
+                      (isLocked && isAdmin)) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReallotModal({
+                            isOpen: true,
+                            mode: 'scripts',
+                            targetRecords: [record as CourseEvaluationRecord],
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition cursor-pointer whitespace-nowrap shrink-0"
+                        title={
+                          isLocked
+                            ? 'Coordinator Override: Re-allot locked script to another counsellor'
+                            : 'Re-allot script to a replacement Academic Counsellor'
+                        }
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        <span>{isLocked ? 'Re-allot (Override)' : 'Re-allot'}</span>
+                      </button>
+                    )}
+                  </div>
                   {isLocked ? (
                     <div className="text-xs font-medium text-zinc-800 bg-zinc-100 px-2.5 py-1.5 rounded-lg border border-zinc-200">
                       {activeEvaluatorDisplay}
@@ -1897,10 +1996,29 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
                       {/* Academic Counsellor Allotment */}
                       <td className="p-3.5">
                         {isLocked ? (
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-medium text-zinc-800">
-                              {activeEvaluatorDisplay || 'Unallotted'}
-                            </span>
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium text-zinc-800">
+                                {activeEvaluatorDisplay || 'Unallotted'}
+                              </span>
+                            </div>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReallotModal({
+                                    isOpen: true,
+                                    mode: 'scripts',
+                                    targetRecords: [record as CourseEvaluationRecord],
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition cursor-pointer whitespace-nowrap shrink-0"
+                                title="Coordinator Override: Re-allot locked script while preserving verified marks"
+                              >
+                                <RefreshCw className="w-2.5 h-2.5" />
+                                <span>Re-allot (Override)</span>
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <div className="space-y-1">
@@ -1935,11 +2053,32 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
                               })}
                             </select>
 
-                            {record.allottedDate && (
-                              <p className="text-[10px] text-zinc-400">
-                                Allotted: {formatDate(record.allottedDate)}
-                              </p>
-                            )}
+                            <div className="flex items-center justify-between gap-2 max-w-[240px]">
+                              {record.allottedDate ? (
+                                <p className="text-[10px] text-zinc-400">
+                                  Allotted: {formatDate(record.allottedDate)}
+                                </p>
+                              ) : (
+                                <span />
+                              )}
+                              {activeEvaluatorDisplay && activeEvaluatorDisplay !== 'Unallotted' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setReallotModal({
+                                      isOpen: true,
+                                      mode: 'scripts',
+                                      targetRecords: [record as CourseEvaluationRecord],
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 border border-amber-200/80 rounded transition cursor-pointer whitespace-nowrap shrink-0"
+                                  title="Re-allot script to a replacement Academic Counsellor with unavailability reason"
+                                >
+                                  <RefreshCw className="w-2.5 h-2.5" />
+                                  <span>Re-allot</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         )}
                       </td>
@@ -2468,6 +2607,30 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
           </div>
         </div>
       )}
+
+      {/* Unified Academic Counsellor Re-allotment / Transfer Modal */}
+      <ReallotEvaluatorModal
+        isOpen={reallotModal.isOpen}
+        onClose={() =>
+          setReallotModal({
+            isOpen: false,
+            mode: 'scripts',
+            targetRecords: [],
+          })
+        }
+        mode={reallotModal.mode}
+        source="Evaluation Master"
+        targetRecords={reallotModal.targetRecords}
+        initialTargetEvaluatorId={reallotModal.initialTargetEvaluatorId}
+        initialSourceEvaluatorKey={reallotModal.initialSourceEvaluatorKey}
+        onSuccess={({ updatedCount, targetEvaluator }) => {
+          setSelectedIds([]);
+          setBatchMessage(
+            `Re-allotted ${updatedCount} script(s) to ${targetEvaluator.evaluatorName || targetEvaluator.name} (${targetEvaluator.evaluatorCode}).`
+          );
+          setTimeout(() => setBatchMessage(null), 4500);
+        }}
+      />
     </div>
   );
 };

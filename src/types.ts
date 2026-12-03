@@ -359,6 +359,26 @@ export interface StatusTransitionEntry {
   grade?: string | null;
 }
 
+export const REALLOTMENT_REASONS = [
+  'Academic Counsellor Unavailable',
+  'Medical / Personal Leave',
+  'Out of Station / Transfer',
+  'Workload Balancing',
+  'Subject Mismatch / Correction',
+  'Other',
+] as const;
+
+export type ReallotmentReason = (typeof REALLOTMENT_REASONS)[number];
+
+export interface ReallotmentOptions {
+  reason?: ReallotmentReason | string;
+  customNote?: string;
+  allowLockedOverride?: boolean;
+  source?: 'Evaluation Master' | 'Course Packets Ledger';
+  packetNumber?: string;
+  isReallotment?: boolean;
+}
+
 export interface EvaluatorSyncLogEntry {
   id: string;
   timestamp: string;
@@ -438,6 +458,7 @@ export type AuditActionType =
   | 'PRACTICAL_MARKS_UPDATED'
   | 'PRACTICAL_MARKS_LOCKED'
   | 'EVALUATOR_ALLOTTED'
+  | 'EVALUATOR_REALLOTTED'
   | 'PACKET_CREATED'
   | 'PACKET_UPDATED'
   | 'BILL_GENERATED'

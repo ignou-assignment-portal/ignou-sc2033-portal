@@ -35,6 +35,7 @@ import {
   DiagnosticDiscrepancyItem,
   StatusTransitionAction,
   StatusTransitionEntry,
+  ReallotmentOptions,
 } from '../types';
 import { verifyCourseLedgerIntakeConsistency } from '../utils/diagnosticConsistencyUtility';
 import { THEMES, THEME_STORAGE_KEY, getInitialTheme, applyThemeToDOM } from '../utils/theme';
@@ -237,7 +238,11 @@ interface AppContextType {
   setCourseLedger: React.Dispatch<React.SetStateAction<CourseEvaluationRecord[]>>;
   sessionCourseEvaluations: CourseEvaluationRecord[];
   allCourseEvaluations: CourseEvaluationRecord[];
-  allotEvaluatorToEvaluations: (evaluationIds: string[], evaluatorId: string | null) => void;
+  allotEvaluatorToEvaluations: (
+    evaluationIds: string[],
+    evaluatorId: string | null,
+    options?: ReallotmentOptions
+  ) => { updatedCount: number; skippedLockedCount: number; lockedOverrideCount: number };
   updateEvaluationMarks: (evaluationId: string, marks: number | null) => void;
   toggleLockMarks: (evaluationId: string, shouldLock: boolean) => void;
   batchLockMarks: (evaluationIds: string[], shouldLock: boolean) => void;
@@ -276,7 +281,7 @@ interface AppContextType {
   setCoursePackets: React.Dispatch<React.SetStateAction<CoursePacket[]>>;
   sessionPackets: CoursePacket[];
   createPacket: (data: { courseCode: string; programmeCode: string; evaluatorId: string | null; scriptCount: number; expectedReturnDate?: string; notes?: string; assignedEnrollments?: string[] }) => CoursePacket;
-  updatePacket: (id: string, updates: Partial<CoursePacket>) => void;
+  updatePacket: (id: string, updates: Partial<CoursePacket>, options?: ReallotmentOptions) => void;
   deletePacket: (id: string) => void;
 
   // Evaluators Master
@@ -5768,9 +5773,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [updateMarks]
   );
 
-  // Module B: 2_Course_Evaluation_Master Allotment & Marks Engine Operations
+  // Module B: 2_Course_Evaluation_Master Allotment, Re-Allotment & Marks Engine Operations
   const allotEvaluatorToEvaluations = useCallback(
-    (evaluationIds: string[], evaluatorId: string | null) => {
+    (
+      evaluationIds: string[],
+      evaluatorId: string | null,
+      options?: ReallotmentOptions
+    ): { updatedCount: number; skippedLockedCount: number; lockedOverrideCount: number } => {
       const ev = evaluatorId
         ? evaluators.find(
             (e) =>
@@ -5786,73 +5795,134 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const allottedBy = currentRole === 'ADMIN' ? 'Coordinator Desk' : 'Counter Desk Official';
       const evalDisplayName = ev ? `${ev.evaluatorName || ev.name} (${ev.evaluatorCode})` : null;
 
-      // Track affected records for synchronized packet dispatch update
+      const reasonText = options?.reason?.trim() || '';
+      const customNoteText = options?.customNote?.trim() || '';
+      const reasonSummary = reasonText
+        ? customNoteText
+          ? `${reasonText} (${customNoteText})`
+          : reasonText
+        : customNoteText;
+
+      const canModifyLocked =
+        currentRole === 'ADMIN' && (options ? options.allowLockedOverride === true : true);
+
+      // Compute transitions synchronously against current courseEvaluations so downstream
+      // packet sync, audit trail, and Google Sheets dispatch always receive exact records.
       const affectedRecords: CourseEvaluationRecord[] = [];
+      const previousEvaluatorsSet = new Set<string>();
+      let skippedLockedCount = 0;
+      let lockedOverrideCount = 0;
+      let hadPreviousAllotment = Boolean(options?.isReallotment);
 
-      setCourseEvaluations((prev) => {
-        const updated = prev.map((rec) => {
-          const isMatch =
-            evaluationIds.includes(rec.id) ||
-            (rec.subId && evaluationIds.includes(rec.subId)) ||
-            (rec.Sub_ID && evaluationIds.includes(rec.Sub_ID)) ||
-            (rec.submissionKey && evaluationIds.includes(rec.submissionKey));
-          if (!isMatch) return rec;
-          if (rec.isLocked && currentRole !== 'ADMIN') return rec;
+      const getPrevEvalDisplay = (rec: CourseEvaluationRecord): string | null => {
+        const rawAllot = String(rec.Allotted_Evaluator || rec.allottedEvaluator || '').trim();
+        if (rawAllot && rawAllot.toLowerCase() !== 'unallotted') return rawAllot;
+        if (rec.evaluatorName && rec.evaluatorName.toLowerCase() !== 'unallotted') {
+          return rec.evaluatorCode ? `${rec.evaluatorName} (${rec.evaluatorCode})` : rec.evaluatorName;
+        }
+        if (rec.evaluatorId) {
+          const prevEv = evaluators.find(
+            (e) => e.id === rec.evaluatorId || e.evaluatorCode === rec.evaluatorId
+          );
+          if (prevEv) return `${prevEv.evaluatorName || prevEv.name} (${prevEv.evaluatorCode})`;
+          return rec.evaluatorId;
+        }
+        return null;
+      };
 
-          const prevStatus = rec.status;
-          const newStatus: EvaluationStatus = (rec.isLocked
-            ? 'Marks Locked'
-            : rec.marks !== null
-            ? 'Evaluated'
-            : ev
-            ? 'Allotted'
-            : 'Pending Allotment') as EvaluationStatus;
+      const nextEvaluations = courseEvaluations.map((rec) => {
+        const isMatch =
+          evaluationIds.includes(rec.id) ||
+          (rec.subId && evaluationIds.includes(rec.subId)) ||
+          (rec.Sub_ID && evaluationIds.includes(rec.Sub_ID)) ||
+          (rec.submissionKey && evaluationIds.includes(rec.submissionKey));
+        if (!isMatch) return rec;
 
-          const actionType: StatusTransitionAction = !ev
-            ? 'EVALUATOR_UNALLOTTED'
-            : rec.evaluatorId && rec.evaluatorId !== ev.id
-            ? 'EVALUATOR_CHANGED'
-            : 'EVALUATOR_ALLOTTED';
+        if (rec.isLocked && !canModifyLocked) {
+          skippedLockedCount += 1;
+          return rec;
+        }
 
-          const transDetails = ev
-            ? `Allotted to Academic Counsellor ${evalDisplayName || ev.name}${ev.evaluatorCode ? ` (${ev.evaluatorCode})` : ''} for assessment`
-            : 'Academic Counsellor allotment revoked, returned to unassigned pool';
+        const prevDisplay = getPrevEvalDisplay(rec);
+        const isReallottingThisRow = Boolean(
+          ev &&
+            ((prevDisplay && prevDisplay !== evalDisplayName) ||
+              (rec.evaluatorId && rec.evaluatorId !== ev.id) ||
+              options?.isReallotment)
+        );
+        if (prevDisplay) {
+          previousEvaluatorsSet.add(prevDisplay);
+          if (ev && prevDisplay !== evalDisplayName) {
+            hadPreviousAllotment = true;
+          }
+        }
+        if (rec.isLocked) {
+          lockedOverrideCount += 1;
+        }
 
-          const trans = createTransitionEntry({
-            action: actionType,
-            previousStatus: prevStatus,
-            newStatus,
-            details: transDetails,
-            evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
-            evaluatorCode: ev ? ev.evaluatorCode : null,
-            marks: rec.marks,
-            grade: rec.grade,
-          });
+        const prevStatus = rec.status;
+        const newStatus: EvaluationStatus = (rec.isLocked
+          ? 'Marks Locked'
+          : rec.marks !== null
+          ? 'Evaluated'
+          : ev
+          ? 'Allotted'
+          : 'Pending Allotment') as EvaluationStatus;
 
-          const updatedRec: CourseEvaluationRecord = {
-            ...rec,
-            evaluatorId: ev ? ev.id : null,
-            evaluatorCode: ev ? ev.evaluatorCode : null,
-            evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
-            Allotted_Evaluator: evalDisplayName || 'Unallotted',
-            allottedDate: ev ? dateStr : null,
-            allottedBy: ev ? allottedBy : null,
-            status: newStatus,
-            statusHistory: [...(rec.statusHistory || []), trans],
-            updatedAt: now,
-          };
-          affectedRecords.push(updatedRec);
-          return updatedRec;
+        const actionType: StatusTransitionAction = !ev
+          ? 'EVALUATOR_UNALLOTTED'
+          : isReallottingThisRow
+          ? 'EVALUATOR_CHANGED'
+          : 'EVALUATOR_ALLOTTED';
+
+        const reasonSuffix = reasonSummary ? ` — Reason: ${reasonSummary}` : '';
+        const overrideSuffix = rec.isLocked ? ' [Coordinator Locked Override]' : '';
+        const packetSuffix = options?.packetNumber ? ` via Packet ${options.packetNumber}` : '';
+
+        const transDetails = !ev
+          ? `Academic Counsellor allotment revoked${prevDisplay ? ` (was ${prevDisplay})` : ''}${reasonSuffix}${overrideSuffix}`
+          : isReallottingThisRow
+          ? `Re-allotted${packetSuffix} from ${prevDisplay || 'Unallotted'} to ${evalDisplayName}${reasonSuffix}${overrideSuffix}`
+          : `Allotted${packetSuffix} to Academic Counsellor ${evalDisplayName}${reasonSuffix}${overrideSuffix}`;
+
+        const trans = createTransitionEntry({
+          action: actionType,
+          previousStatus: prevStatus,
+          newStatus,
+          details: transDetails,
+          evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
+          evaluatorCode: ev ? ev.evaluatorCode : null,
+          marks: rec.marks,
+          grade: rec.grade,
         });
 
-        try {
-          localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(updated));
-        } catch {}
-
-        return updated;
+        const updatedRec: CourseEvaluationRecord = {
+          ...rec,
+          evaluatorId: ev ? ev.id : null,
+          evaluatorCode: ev ? ev.evaluatorCode : null,
+          evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
+          Allotted_Evaluator: evalDisplayName || 'Unallotted',
+          allottedEvaluator: evalDisplayName || 'Unallotted',
+          allottedDate: ev ? dateStr : null,
+          allottedBy: ev ? allottedBy : null,
+          status: newStatus,
+          Status: newStatus,
+          statusHistory: [...(rec.statusHistory || []), trans],
+          updatedAt: now,
+        };
+        affectedRecords.push(updatedRec);
+        return updatedRec;
       });
 
-      // VICE VERSA BIDIRECTIONAL SYNC: Synchronize affected scripts with Course Packets dispatch
+      if (affectedRecords.length > 0) {
+        setCourseEvaluations(nextEvaluations);
+        try {
+          localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(nextEvaluations));
+          localStorage.setItem('ignou_sc2033_ledger', JSON.stringify(nextEvaluations));
+        } catch {}
+      }
+
+      // VICE VERSA BIDIRECTIONAL SYNC: Safe Packet Update & Partial Splitting
       if (affectedRecords.length > 0) {
         setPackets((prevPackets) => {
           let nextPackets = [...prevPackets];
@@ -5867,10 +5937,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const cCode = (rec.courseCode || rec.Course_Code || '').trim().toUpperCase();
             const sName = rec.session || rec.Session || currentSession;
             const pCode = rec.programmeCode || rec.Programme || 'IGNOU';
-            const enr = (rec.enrollmentNo || rec.Enrollment_No || '').trim().toUpperCase();
+            const enr = normalizeDiagnosticEnrollment(rec.enrollmentNo || rec.Enrollment_No);
             if (!cCode || !enr) return;
 
-            const groupKey = `${normalizeSessionName(sName)}_${cCode}`;
+            const groupKey = `${normalizeSessionName(sName)}_${normalizeDiagnosticCourse(cCode)}`;
             if (!courseGroups.has(groupKey)) {
               courseGroups.set(groupKey, {
                 session: sName,
@@ -5885,73 +5955,164 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           });
 
-          if (ev) {
-            // Case 1: Academic Counsellor assigned
-            courseGroups.forEach((group) => {
-              const normCourse = group.courseCode.trim().toUpperCase();
-              const normSess = normalizeSessionName(group.session);
+          const transferNoteStamp = reasonSummary
+            ? `Re-allotted on ${dateStr} to ${evalDisplayName || 'Unallotted'} (${reasonSummary})`
+            : `Re-allotted on ${dateStr} to ${evalDisplayName || 'Unallotted'}`;
 
-              // Check if any existing packet contains any of these candidate scripts
-              const existingPacketWithScript = nextPackets.find((p) => {
-                const pCourse = p.courseCode.trim().toUpperCase();
+          const appendNote = (existingNote?: string, noteToAdd?: string): string | undefined => {
+            if (!noteToAdd) return existingNote;
+            if (!existingNote || !existingNote.trim()) return noteToAdd;
+            if (existingNote.includes(noteToAdd)) return existingNote;
+            return `${existingNote} | ${noteToAdd}`;
+          };
+
+          if (ev) {
+            // Case 1: Academic Counsellor assigned or re-allotted
+            courseGroups.forEach((group) => {
+              const normCourse = normalizeDiagnosticCourse(group.courseCode);
+              const normSess = normalizeSessionName(group.session);
+              const movedSet = new Set(group.enrollments.map((e) => normalizeDiagnosticEnrollment(e)));
+
+              // Check if target evaluator already has an active packet for this course & session
+              const existingTargetPacket = nextPackets.find((p) => {
+                const pCourse = normalizeDiagnosticCourse(p.courseCode);
                 const pSess = normalizeSessionName(p.session);
-                if (pCourse !== normCourse || pSess !== normSess) return false;
-                const pEnrs = (p.assignedEnrollments || []).map((e) => e.trim().toUpperCase());
-                return group.enrollments.some((enr) => pEnrs.includes(enr));
+                return (
+                  pCourse === normCourse &&
+                  pSess === normSess &&
+                  p.evaluatorId === ev.id &&
+                  p.status !== 'Evaluated'
+                );
               });
 
-              if (existingPacketWithScript) {
-                nextPackets = nextPackets.map((pkt) => {
-                  if (pkt.id === existingPacketWithScript.id) {
-                    const mergedEnrollments = Array.from(
-                      new Set([...(pkt.assignedEnrollments || []), ...group.enrollments])
+              // Check if all moved scripts come from a single source packet whose ENTIRE script list is being moved
+              const fullSourcePacket = !existingTargetPacket
+                ? nextPackets.find((p) => {
+                    const pCourse = normalizeDiagnosticCourse(p.courseCode);
+                    const pSess = normalizeSessionName(p.session);
+                    if (pCourse !== normCourse || pSess !== normSess) return false;
+                    const pEnrs = (p.assignedEnrollments || []).map((e) =>
+                      normalizeDiagnosticEnrollment(e)
                     );
-                    return {
-                      ...pkt,
-                      evaluatorId: ev.id,
-                      status: pkt.status === 'Evaluated' ? 'Evaluated' : 'Dispatched',
-                      assignedDate: pkt.assignedDate || dateStr,
-                      assignedEnrollments: mergedEnrollments,
-                      scriptCount: mergedEnrollments.length,
-                    };
-                  }
-                  return pkt;
-                });
-              } else {
-                // Check if an active packet for this course and evaluator exists
-                const existingActiveEvaluatorPacket = nextPackets.find((p) => {
-                  const pCourse = p.courseCode.trim().toUpperCase();
-                  const pSess = normalizeSessionName(p.session);
-                  return (
-                    pCourse === normCourse &&
-                    pSess === normSess &&
-                    p.evaluatorId === ev.id &&
-                    p.status !== 'Evaluated'
-                  );
-                });
+                    if (pEnrs.length === 0) return false;
+                    return (
+                      pEnrs.every((e) => movedSet.has(e)) &&
+                      p.evaluatorId !== ev.id
+                    );
+                  })
+                : undefined;
 
-                if (existingActiveEvaluatorPacket) {
-                  nextPackets = nextPackets.map((pkt) => {
-                    if (pkt.id === existingActiveEvaluatorPacket.id) {
+              if (fullSourcePacket) {
+                // Full packet transfer: preserve physical packet number in place & detach any moved enrollments from other packets
+                nextPackets = nextPackets
+                  .map((pkt) => {
+                    if (pkt.id === fullSourcePacket.id) {
                       const mergedEnrollments = Array.from(
-                        new Set([...(pkt.assignedEnrollments || []), ...group.enrollments])
+                        new Set([
+                          ...(pkt.assignedEnrollments || []).map((e) =>
+                            normalizeDiagnosticEnrollment(e)
+                          ),
+                          ...group.enrollments,
+                        ])
+                      );
+                      return {
+                        ...pkt,
+                        evaluatorId: ev.id,
+                        status: (pkt.status === 'Evaluated' ? 'Evaluated' : 'Dispatched') as CoursePacket['status'],
+                        assignedDate: dateStr,
+                        assignedEnrollments: mergedEnrollments,
+                        scriptCount: mergedEnrollments.length,
+                        notes: hadPreviousAllotment
+                          ? appendNote(pkt.notes, transferNoteStamp)
+                          : pkt.notes,
+                      };
+                    }
+                    const pCourse = normalizeDiagnosticCourse(pkt.courseCode);
+                    const pSess = normalizeSessionName(pkt.session);
+                    if (pCourse !== normCourse || pSess !== normSess) return pkt;
+                    const currentEnrs = pkt.assignedEnrollments || [];
+                    const remaining = currentEnrs.filter(
+                      (e) => !movedSet.has(normalizeDiagnosticEnrollment(e))
+                    );
+                    if (remaining.length !== currentEnrs.length) {
+                      return {
+                        ...pkt,
+                        assignedEnrollments: remaining,
+                        scriptCount: remaining.length,
+                      };
+                    }
+                    return pkt;
+                  })
+                  .filter((pkt) => pkt.id === fullSourcePacket.id || pkt.scriptCount > 0 || (pkt.assignedEnrollments || []).length > 0);
+              } else {
+                // Partial transfer or new allotment:
+                // 1) Safely detach moved enrollments from any other evaluator's packet without altering untouched scripts
+                nextPackets = nextPackets
+                  .map((pkt) => {
+                    const pCourse = normalizeDiagnosticCourse(pkt.courseCode);
+                    const pSess = normalizeSessionName(pkt.session);
+                    if (pCourse !== normCourse || pSess !== normSess) return pkt;
+                    if (pkt.evaluatorId === ev.id) return pkt;
+
+                    const currentEnrs = pkt.assignedEnrollments || [];
+                    const remaining = currentEnrs.filter(
+                      (e) => !movedSet.has(normalizeDiagnosticEnrollment(e))
+                    );
+                    if (remaining.length !== currentEnrs.length) {
+                      return {
+                        ...pkt,
+                        assignedEnrollments: remaining,
+                        scriptCount: remaining.length,
+                        notes:
+                          remaining.length > 0 && hadPreviousAllotment
+                            ? appendNote(
+                                pkt.notes,
+                                `${currentEnrs.length - remaining.length} script(s) transferred to ${evalDisplayName} on ${dateStr}`
+                              )
+                            : pkt.notes,
+                      };
+                    }
+                    return pkt;
+                  })
+                  .filter((pkt) => {
+                    const pCourse = normalizeDiagnosticCourse(pkt.courseCode);
+                    const pSess = normalizeSessionName(pkt.session);
+                    if (pCourse === normCourse && pSess === normSess && pkt.evaluatorId !== ev.id) {
+                      return (pkt.assignedEnrollments || []).length > 0;
+                    }
+                    return true;
+                  });
+
+                // 2) Merge into target evaluator's active packet or create a new sequenced packet
+                if (existingTargetPacket) {
+                  nextPackets = nextPackets.map((pkt) => {
+                    if (pkt.id === existingTargetPacket.id) {
+                      const mergedEnrollments = Array.from(
+                        new Set([
+                          ...(pkt.assignedEnrollments || []).map((e) =>
+                            normalizeDiagnosticEnrollment(e)
+                          ),
+                          ...group.enrollments,
+                        ])
                       );
                       return {
                         ...pkt,
                         assignedEnrollments: mergedEnrollments,
                         scriptCount: mergedEnrollments.length,
+                        notes: hadPreviousAllotment
+                          ? appendNote(pkt.notes, transferNoteStamp)
+                          : pkt.notes,
                       };
                     }
                     return pkt;
                   });
                 } else {
-                  // Create a new CoursePacket for this course and evaluator
                   const sessionCode = generateSessionCode(group.session);
                   const cleanCode = group.courseCode.replace(/[^a-zA-Z0-9]/g, '');
                   const existingForCourse = nextPackets.filter(
                     (p) =>
                       normalizeSessionName(p.session) === normSess &&
-                      p.courseCode.trim().toUpperCase() === normCourse
+                      normalizeDiagnosticCourse(p.courseCode) === normCourse
                   );
                   const packetNumber = `PKT-${sessionCode}-${cleanCode}-${String(
                     existingForCourse.length + 1
@@ -5969,7 +6130,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     expectedReturnDate: null,
                     returnedDate: null,
                     status: 'Dispatched',
-                    notes: `Created from Evaluation Master allotment to ${ev.evaluatorName || ev.name}`,
+                    notes: hadPreviousAllotment
+                      ? transferNoteStamp
+                      : `Created from Evaluation Master allotment to ${ev.evaluatorName || ev.name}`,
                     assignedEnrollments: group.enrollments,
                   };
                   nextPackets = [newPkt, ...nextPackets];
@@ -5979,17 +6142,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           } else {
             // Case 2: Academic Counsellor unallotted / removed
             courseGroups.forEach((group) => {
-              const normCourse = group.courseCode.trim().toUpperCase();
+              const normCourse = normalizeDiagnosticCourse(group.courseCode);
               const normSess = normalizeSessionName(group.session);
-              const unallotEnrollments = new Set(group.enrollments.map((e) => e.trim().toUpperCase()));
+              const unallotEnrollments = new Set(
+                group.enrollments.map((e) => normalizeDiagnosticEnrollment(e))
+              );
 
               nextPackets = nextPackets.map((pkt) => {
-                const pCourse = pkt.courseCode.trim().toUpperCase();
+                const pCourse = normalizeDiagnosticCourse(pkt.courseCode);
                 const pSess = normalizeSessionName(pkt.session);
                 if (pCourse !== normCourse || pSess !== normSess) return pkt;
 
                 const currentEnrs = pkt.assignedEnrollments || [];
-                const remaining = currentEnrs.filter((e) => !unallotEnrollments.has(e.trim().toUpperCase()));
+                const remaining = currentEnrs.filter(
+                  (e) => !unallotEnrollments.has(normalizeDiagnosticEnrollment(e))
+                );
 
                 if (remaining.length === 0) {
                   return {
@@ -6018,27 +6185,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
 
-      // Dispatch ALLOT_EVALUATOR to Google Sheets with full canonical key and metadata
+      // Dispatch ALLOT_EVALUATOR updates to Google Sheets (batch for >1, single for 1)
       if (affectedRecords.length > 0) {
-        affectedRecords.forEach((rec) => {
-          const cleanEnr = (rec.enrollmentNo || rec.Enrollment_No || '').trim();
+        const logSource = options?.source || 'Evaluation Master';
+        const syncSource: 'Evaluation Master' | 'Packet Dispatch' | 'Batch Allotment' | 'Manual Re-Sync' =
+          logSource === 'Course Packets Ledger' ? 'Packet Dispatch' : 'Evaluation Master';
+        const batchPayload = affectedRecords.map((rec) => {
+          const cleanEnr = normalizeDiagnosticEnrollment(rec.enrollmentNo || rec.Enrollment_No);
           const cleanCourse = (rec.courseCode || rec.Course_Code || '').trim().toUpperCase();
           const recSess = rec.session || rec.Session || currentSession;
           const canonicalKey = normalizeAssignmentKey(rec.id, cleanEnr, cleanCourse, recSess);
 
-          postAllotEvaluator(rec.id, {
-            id: ev ? ev.id : '',
-            name: ev ? (ev.evaluatorName || ev.name) : 'Unallotted',
-            evaluatorCode: ev ? ev.evaluatorCode : '',
-            Allotted_Evaluator: evalDisplayName || 'Unallotted',
-            enrollmentNo: cleanEnr,
-            courseCode: cleanCourse,
-            session: recSess,
-            statusHistory: rec.statusHistory,
-          }).catch((err) => console.warn(err));
-
           logEvaluatorSync({
-            source: 'Evaluation Master',
+            source: syncSource,
             action: ev ? 'ALLOT' : 'UNALLOT',
             evaluatorId: ev ? ev.id : null,
             evaluatorName: evalDisplayName || 'Unallotted',
@@ -6049,28 +6208,104 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             courseCode: cleanCourse,
             session: recSess,
             status: 'DISPATCHED',
-            details: `Allotment updated via Evaluation Master to ${evalDisplayName || 'Unallotted'}`,
+            details: `${hadPreviousAllotment ? 'Re-allotted' : 'Allotted'} via ${logSource} to ${evalDisplayName || 'Unallotted'}${reasonSummary ? ` (${reasonSummary})` : ''}`,
           });
+
+          return {
+            subId: rec.id,
+            assignmentId: canonicalKey || rec.id,
+            enrollmentNo: cleanEnr,
+            courseCode: cleanCourse,
+            session: recSess,
+            evaluatorId: ev ? ev.id : '',
+            evaluatorName: ev ? (ev.evaluatorName || ev.name) : 'Unallotted',
+            evaluatorCode: ev ? ev.evaluatorCode : '',
+            Allotted_Evaluator: evalDisplayName || 'Unallotted',
+            allowInsert: false,
+          };
         });
 
+        if (affectedRecords.length === 1) {
+          const single = affectedRecords[0];
+          postAllotEvaluator(single.id, {
+            id: ev ? ev.id : '',
+            name: ev ? (ev.evaluatorName || ev.name) : 'Unallotted',
+            evaluatorCode: ev ? ev.evaluatorCode : '',
+            Allotted_Evaluator: evalDisplayName || 'Unallotted',
+            enrollmentNo: normalizeDiagnosticEnrollment(single.enrollmentNo || single.Enrollment_No),
+            courseCode: (single.courseCode || single.Course_Code || '').trim().toUpperCase(),
+            session: single.session || single.Session || currentSession,
+            statusHistory: single.statusHistory,
+          }).catch((err) => console.warn(err));
+        } else {
+          postBatchAllotEvaluator(batchPayload).catch((err) =>
+            console.warn('[allotEvaluatorToEvaluations] postBatchAllotEvaluator error:', err)
+          );
+        }
+
         if (ev) {
+          const prevList = Array.from(previousEvaluatorsSet);
           logAuditEvent({
-            action: 'EVALUATOR_ALLOTTED',
+            action: hadPreviousAllotment ? 'EVALUATOR_REALLOTTED' : 'EVALUATOR_ALLOTTED',
             category: 'MARKS_EVALUATION',
-            actor: currentRole === 'ADMIN' ? `${settings.coordinatorName || 'Coordinator'} (Admin)` : 'Desk Official',
+            actor:
+              currentRole === 'ADMIN'
+                ? `${settings.coordinatorName || 'Coordinator'} (Admin)`
+                : 'Desk Official',
             role: currentRole,
             session: currentSession,
             targetIdentifier: `${ev.evaluatorCode} (${ev.evaluatorName || ev.name})`,
-            summary: `Allotted Academic Counsellor ${ev.evaluatorName || ev.name} (${ev.evaluatorCode}) to ${affectedRecords.length} script${affectedRecords.length === 1 ? '' : 's'}`,
+            summary: hadPreviousAllotment
+              ? `Re-allotted ${affectedRecords.length} script${affectedRecords.length === 1 ? '' : 's'}${prevList.length > 0 ? ` from ${prevList.join(', ')}` : ''} to ${ev.evaluatorName || ev.name} (${ev.evaluatorCode})${reasonSummary ? ` — ${reasonSummary}` : ''}${lockedOverrideCount > 0 ? ` [${lockedOverrideCount} locked override]` : ''}`
+              : `Allotted Academic Counsellor ${ev.evaluatorName || ev.name} (${ev.evaluatorCode}) to ${affectedRecords.length} script${affectedRecords.length === 1 ? '' : 's'}`,
             status: 'SUCCESS',
-            details: { evaluatorCode: ev.evaluatorCode, count: affectedRecords.length, ids: affectedRecords.map((r) => r.id) },
+            details: {
+              source: logSource,
+              previousEvaluators: prevList,
+              newEvaluatorCode: ev.evaluatorCode,
+              newEvaluatorName: ev.evaluatorName || ev.name,
+              reason: reasonText || undefined,
+              customNote: customNoteText || undefined,
+              lockedOverrideCount,
+              skippedLockedCount,
+              affectedCount: affectedRecords.length,
+              ids: affectedRecords.map((r) => r.id),
+            },
           });
         }
       }
 
-      showToast('Saved & Synced with Google Sheet', 'success');
+      if (affectedRecords.length > 0) {
+        showToast(
+          hadPreviousAllotment && ev
+            ? `Re-allotted ${affectedRecords.length} script${affectedRecords.length === 1 ? '' : 's'} to ${evalDisplayName} & synced`
+            : 'Saved & Synced with Google Sheet',
+          'success'
+        );
+      } else if (skippedLockedCount > 0) {
+        showToast(
+          `${skippedLockedCount} locked script(s) skipped. Coordinator override required.`,
+          'info'
+        );
+      }
+
+      return {
+        updatedCount: affectedRecords.length,
+        skippedLockedCount,
+        lockedOverrideCount,
+      };
     },
-    [evaluators, currentRole, showToast, logAuditEvent, settings.coordinatorName, currentSession, postAllotEvaluator, logEvaluatorSync]
+    [
+      courseEvaluations,
+      evaluators,
+      currentRole,
+      showToast,
+      logAuditEvent,
+      settings.coordinatorName,
+      currentSession,
+      postAllotEvaluator,
+      logEvaluatorSync,
+    ]
   );
 
   const updateEvaluationMarks = useCallback(
@@ -6549,218 +6784,281 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updatePacket = useCallback(
-    (id: string, updates: Partial<CoursePacket>) => {
+    (id: string, updates: Partial<CoursePacket>, options?: ReallotmentOptions) => {
       const now = new Date().toISOString();
       const dateStr = now.split('T')[0];
       const allottedBy = currentRole === 'ADMIN' ? 'Coordinator Desk' : 'Counter Desk Official';
 
-      let targetPkt: CoursePacket | undefined;
-      setPackets((prev) => {
-        return prev.map((pkt) => {
-          if (pkt.id === id) {
-            targetPkt = { ...pkt, ...updates };
-            return targetPkt;
-          }
-          return pkt;
-        });
-      });
+      const existingPkt = packets.find((p) => p.id === id);
+      if (!existingPkt) return;
+
+      const prevEvaluatorId = existingPkt.evaluatorId;
+      const effectiveEvaluatorId =
+        updates.evaluatorId !== undefined ? updates.evaluatorId : existingPkt.evaluatorId;
+      const effectiveEnrollments =
+        updates.assignedEnrollments !== undefined
+          ? updates.assignedEnrollments
+          : existingPkt.assignedEnrollments || [];
+
+      const prevEvObj = prevEvaluatorId
+        ? evaluators.find((e) => e.id === prevEvaluatorId || e.evaluatorCode === prevEvaluatorId)
+        : null;
+      const prevEvalDisplay = prevEvObj
+        ? `${prevEvObj.evaluatorName || prevEvObj.name} (${prevEvObj.evaluatorCode})`
+        : prevEvaluatorId || null;
+
+      const ev = effectiveEvaluatorId
+        ? evaluators.find(
+            (e) =>
+              e.id === effectiveEvaluatorId ||
+              e.evaluatorCode === effectiveEvaluatorId ||
+              `${e.evaluatorName || e.name} (${e.evaluatorCode})` === effectiveEvaluatorId ||
+              (e.evaluatorName && effectiveEvaluatorId.includes(e.evaluatorName)) ||
+              (e.name && effectiveEvaluatorId.includes(e.name))
+          )
+        : null;
+      const evalDisplayName = ev
+        ? `${ev.evaluatorName || ev.name} (${ev.evaluatorCode})`
+        : effectiveEvaluatorId || null;
+
+      const isReallotment = Boolean(
+        options?.isReallotment ||
+          (updates.evaluatorId !== undefined &&
+            prevEvaluatorId &&
+            effectiveEvaluatorId &&
+            prevEvaluatorId !== effectiveEvaluatorId)
+      );
+
+      const reasonText = options?.reason?.trim() || '';
+      const customNoteText = options?.customNote?.trim() || '';
+      const reasonSummary = reasonText
+        ? customNoteText
+          ? `${reasonText} (${customNoteText})`
+          : reasonText
+        : customNoteText;
+
+      let finalNotes = updates.notes !== undefined ? updates.notes : existingPkt.notes;
+      if (isReallotment && evalDisplayName && reasonSummary) {
+        const transferNote = `Re-allotted on ${dateStr} from ${prevEvalDisplay || 'Previous Counsellor'} to ${evalDisplayName} (${reasonSummary})`;
+        if (!finalNotes || !finalNotes.includes(transferNote)) {
+          finalNotes = finalNotes && finalNotes.trim() ? `${finalNotes} | ${transferNote}` : transferNote;
+        }
+      }
+
+      const finalUpdates: Partial<CoursePacket> = {
+        ...updates,
+        notes: finalNotes,
+      };
+      const updatedPkt: CoursePacket = { ...existingPkt, ...finalUpdates };
+
+      setPackets((prev) => prev.map((pkt) => (pkt.id === id ? updatedPkt : pkt)));
 
       // BIDIRECTIONAL SYNC: Synchronize candidate scripts in Evaluation Master
       if (updates.evaluatorId !== undefined || updates.assignedEnrollments !== undefined) {
-        const currentPkt = targetPkt || packets.find((p) => p.id === id);
-        if (!currentPkt) return;
-
-        const effectiveEvaluatorId =
-          updates.evaluatorId !== undefined ? updates.evaluatorId : currentPkt.evaluatorId;
-        const effectiveEnrollments =
-          updates.assignedEnrollments !== undefined
-            ? updates.assignedEnrollments
-            : currentPkt.assignedEnrollments || [];
-
-        const assignedSet = new Set(effectiveEnrollments.map((e) => normalizeDiagnosticEnrollment(e)));
+        const assignedSet = new Set(
+          effectiveEnrollments.map((e) => normalizeDiagnosticEnrollment(e))
+        );
         const prevAssignedSet = new Set(
-          (currentPkt.assignedEnrollments || []).map((e) => normalizeDiagnosticEnrollment(e))
+          (existingPkt.assignedEnrollments || []).map((e) => normalizeDiagnosticEnrollment(e))
         );
 
-        const ev = effectiveEvaluatorId
-          ? evaluators.find(
-              (e) =>
-                e.id === effectiveEvaluatorId ||
-                e.evaluatorCode === effectiveEvaluatorId ||
-                `${e.evaluatorName || e.name} (${e.evaluatorCode})` === effectiveEvaluatorId ||
-                (e.evaluatorName && effectiveEvaluatorId.includes(e.evaluatorName)) ||
-                (e.name && effectiveEvaluatorId.includes(e.name))
-            )
-          : null;
-        const evalDisplayName = ev ? `${ev.evaluatorName || ev.name} (${ev.evaluatorCode})` : (effectiveEvaluatorId || null);
-        const normCourse = currentPkt.courseCode.trim().toUpperCase();
-        const normSess = normalizeSessionName(currentPkt.session || currentSession);
+        const normCourse = existingPkt.courseCode.trim().toUpperCase();
+        const normSess = normalizeSessionName(existingPkt.session || currentSession);
+        const canModifyLocked =
+          currentRole === 'ADMIN' && (options ? options.allowLockedOverride === true : true);
+
         const affectedAllottedRecords: CourseEvaluationRecord[] = [];
         const affectedUnallottedRecords: CourseEvaluationRecord[] = [];
         const matchedEnrs = new Set<string>();
+        let lockedOverrideCount = 0;
 
-        setCourseEvaluations((prev) => {
-          let changed = false;
-          const updated = prev.map((rec) => {
-            const recCourse = (rec.courseCode || rec.Course_Code || '').trim().toUpperCase();
-            const recSession = normalizeSessionName(rec.session || rec.Session || '');
-            const recEnr = normalizeDiagnosticEnrollment(rec.enrollmentNo || rec.Enrollment_No);
+        let changed = false;
+        const nextEvals = courseEvaluations.map((rec) => {
+          const recCourse = (rec.courseCode || rec.Course_Code || '').trim().toUpperCase();
+          const recSession = normalizeSessionName(rec.session || rec.Session || '');
+          const recEnr = normalizeDiagnosticEnrollment(rec.enrollmentNo || rec.Enrollment_No);
 
-            const courseMatches =
-              recCourse === normCourse ||
-              normalizeDiagnosticCourse(recCourse) === normalizeDiagnosticCourse(normCourse);
+          const courseMatches =
+            recCourse === normCourse ||
+            normalizeDiagnosticCourse(recCourse) === normalizeDiagnosticCourse(normCourse);
 
-            if (!courseMatches) return rec;
-            if (recSession && normSess && norm(recSession) !== norm(normSess)) return rec;
-            if (rec.isLocked && currentRole !== 'ADMIN') return rec;
+          if (!courseMatches) return rec;
+          if (recSession && normSess && norm(recSession) !== norm(normSess)) return rec;
+          if (rec.isLocked && !canModifyLocked) return rec;
 
-            // Script is currently in packet
-            if (assignedSet.has(recEnr)) {
-              matchedEnrs.add(recEnr);
-              const prevStatus = rec.status;
-              const newStatus: EvaluationStatus = (rec.isLocked
+          // Script is currently in packet
+          if (assignedSet.has(recEnr)) {
+            matchedEnrs.add(recEnr);
+            changed = true;
+            if (rec.isLocked) lockedOverrideCount += 1;
+
+            const prevStatus = rec.status;
+            const newStatus: EvaluationStatus = (rec.isLocked
+              ? 'Marks Locked'
+              : rec.marks !== null
+              ? 'Evaluated'
+              : ev || effectiveEvaluatorId
+              ? 'Allotted'
+              : 'Pending Allotment') as EvaluationStatus;
+
+            const reasonSuffix = reasonSummary ? ` — Reason: ${reasonSummary}` : '';
+            const overrideSuffix = rec.isLocked ? ' [Coordinator Locked Override]' : '';
+            const transDetails =
+              ev || effectiveEvaluatorId
+                ? isReallotment
+                  ? `Re-allotted via Course Packet ${existingPkt.packetNumber} from ${prevEvalDisplay || rec.Allotted_Evaluator || 'Previous Counsellor'} to ${evalDisplayName || 'Academic Counsellor'}${reasonSuffix}${overrideSuffix}`
+                  : `Allotted via Course Packet ${existingPkt.packetNumber} to ${evalDisplayName || 'Academic Counsellor'}${reasonSuffix}${overrideSuffix}`
+                : `Evaluator removed via Course Packet ${existingPkt.packetNumber}${reasonSuffix}`;
+
+            const trans = createTransitionEntry({
+              action:
+                ev || effectiveEvaluatorId
+                  ? isReallotment || rec.evaluatorId
+                    ? 'EVALUATOR_CHANGED'
+                    : 'EVALUATOR_ALLOTTED'
+                  : 'EVALUATOR_UNALLOTTED',
+              previousStatus: prevStatus,
+              newStatus,
+              details: transDetails,
+              evaluatorName: ev ? ev.evaluatorName || ev.name : null,
+              evaluatorCode: ev ? ev.evaluatorCode : null,
+              marks: rec.marks,
+              grade: rec.grade,
+            });
+
+            const updatedItem: CourseEvaluationRecord = {
+              ...rec,
+              evaluatorId: ev ? ev.id : effectiveEvaluatorId || null,
+              evaluatorCode: ev ? ev.evaluatorCode : null,
+              evaluatorName: ev ? ev.evaluatorName || ev.name : null,
+              Allotted_Evaluator: evalDisplayName || 'Unallotted',
+              allottedEvaluator: evalDisplayName || 'Unallotted',
+              allottedDate: ev || effectiveEvaluatorId ? (isReallotment ? dateStr : rec.allottedDate || dateStr) : null,
+              allottedBy: ev || effectiveEvaluatorId ? allottedBy : null,
+              status: newStatus,
+              Status: newStatus,
+              statusHistory: [...(rec.statusHistory || []), trans],
+              updatedAt: now,
+            };
+            affectedAllottedRecords.push(updatedItem);
+            return updatedItem;
+          }
+
+          // Script was removed from packet
+          if (prevAssignedSet.has(recEnr) && !assignedSet.has(recEnr)) {
+            changed = true;
+            const unallotTrans = createTransitionEntry({
+              action: 'EVALUATOR_UNALLOTTED',
+              previousStatus: rec.status,
+              newStatus: (rec.isLocked
                 ? 'Marks Locked'
                 : rec.marks !== null
                 ? 'Evaluated'
-                : (ev || effectiveEvaluatorId)
-                ? 'Allotted'
-                : 'Pending Allotment') as EvaluationStatus;
-
-              const trans = createTransitionEntry({
-                action: (ev || effectiveEvaluatorId) ? (rec.evaluatorId ? 'EVALUATOR_CHANGED' : 'EVALUATOR_ALLOTTED') : 'EVALUATOR_UNALLOTTED',
-                previousStatus: prevStatus,
-                newStatus,
-                details: `Allotted via Course Packet ${currentPkt.packetNumber} to ${evalDisplayName || 'Academic Counsellor'}`,
-                evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
-                evaluatorCode: ev ? ev.evaluatorCode : null,
-                marks: rec.marks,
-                grade: rec.grade,
-              });
-
-              const updatedItem: CourseEvaluationRecord = {
-                ...rec,
-                evaluatorId: ev ? ev.id : (effectiveEvaluatorId || null),
-                evaluatorCode: ev ? ev.evaluatorCode : null,
-                evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
-                Allotted_Evaluator: evalDisplayName || 'Unallotted',
-                allottedEvaluator: evalDisplayName || 'Unallotted',
-                allottedDate: (ev || effectiveEvaluatorId) ? (rec.allottedDate || dateStr) : null,
-                allottedBy: (ev || effectiveEvaluatorId) ? (rec.allottedBy || allottedBy) : null,
-                status: newStatus,
-                statusHistory: [...(rec.statusHistory || []), trans],
-                updatedAt: now,
-              };
-              affectedAllottedRecords.push(updatedItem);
-              return updatedItem;
-            }
-
-            // Script was removed from packet
-            if (prevAssignedSet.has(recEnr) && !assignedSet.has(recEnr)) {
-              changed = true;
-              const unallotTrans = createTransitionEntry({
-                action: 'EVALUATOR_UNALLOTTED',
-                previousStatus: rec.status,
-                newStatus: (rec.isLocked ? 'Marks Locked' : rec.marks !== null ? 'Evaluated' : 'Pending Allotment') as EvaluationStatus,
-                details: `Evaluator unallotted: removed from Course Packet ${currentPkt.packetNumber}`,
-                marks: rec.marks,
-                grade: rec.grade,
-              });
-              const updatedItem: CourseEvaluationRecord = {
-                ...rec,
-                evaluatorId: null,
-                evaluatorCode: null,
-                evaluatorName: null,
-                Allotted_Evaluator: 'Unallotted',
-                allottedEvaluator: 'Unallotted',
-                allottedDate: null,
-                allottedBy: null,
-                status: (rec.isLocked
-                  ? 'Marks Locked'
-                  : rec.marks !== null
-                  ? 'Evaluated'
-                  : 'Pending Allotment') as EvaluationStatus,
-                statusHistory: [...(rec.statusHistory || []), unallotTrans],
-                updatedAt: now,
-              };
-              affectedUnallottedRecords.push(updatedItem);
-              return updatedItem;
-            }
-
-            return rec;
-          });
-
-          // Check if any assigned script was missing from courseEvaluations
-          if (assignedSet.size > 0) {
-            effectiveEnrollments.forEach((rawE) => {
-              const normE = normalizeDiagnosticEnrollment(rawE);
-              if (!normE || matchedEnrs.has(normE)) return;
-
-              const matchingIntake = intakes.find(
-                (i) => normalizeDiagnosticEnrollment(i.enrollmentNo) === normE
-              );
-              const candName = matchingIntake?.studentName || (matchingIntake as any)?.candidateName || `Candidate ${normE}`;
-              const prog = matchingIntake?.programmeCode || (matchingIntake as any)?.programme || currentPkt.programmeCode || 'IGNOU';
-              const subId = `SUB_${normE}_${normCourse.replace(/[^A-Za-z0-9]/g, '')}_${(currentPkt.session || currentSession).replace(/\s+/g, '')}`;
-
-              const newRec: CourseEvaluationRecord = {
-                id: subId,
-                subId,
-                Sub_ID: subId,
-                submissionKey: subId,
-                intakeId: matchingIntake?.id || `intake-${normE}`,
-                tokenNo: matchingIntake?.tokenNo || `TOK-${normE.slice(-4)}`,
-                enrollmentNo: normE,
-                studentName: candName,
-                candidateName: candName,
-                programmeCode: prog,
-                courseCode: currentPkt.courseCode,
-                session: currentPkt.session || currentSession,
-                componentType: 'Assignment',
-                isPractical: false,
-                marks: null,
-                grade: null,
-                gradeLabel: null,
-                status: (ev || effectiveEvaluatorId) ? 'Allotted' : 'Pending Allotment',
-                evaluatorId: ev ? ev.id : (effectiveEvaluatorId || null),
-                evaluatorCode: ev ? ev.evaluatorCode : null,
-                evaluatorName: ev ? (ev.evaluatorName || ev.name) : null,
-                Allotted_Evaluator: evalDisplayName || 'Unallotted',
-                allottedEvaluator: evalDisplayName || 'Unallotted',
-                allottedDate: (ev || effectiveEvaluatorId) ? dateStr : null,
-                allottedBy: (ev || effectiveEvaluatorId) ? allottedBy : null,
-                isLocked: false,
-                lockedAt: null,
-                lockedBy: null,
-                submissionDate: dateStr,
-                receiptDate: dateStr,
-                updatedAt: now,
-                Session: currentPkt.session || currentSession,
-                Enrollment_No: normE,
-                Candidate_Name: candName,
-                Programme: prog,
-                Course_Code: currentPkt.courseCode,
-                Marks: null,
-                Status: (ev || effectiveEvaluatorId) ? 'Allotted' : 'Pending Allotment',
-                Submission_Date: dateStr,
-                submissionMode: 'In-Person (Desk)',
-              };
-              changed = true;
-              affectedAllottedRecords.push(newRec);
-              updated.push(newRec);
-              matchedEnrs.add(normE);
+                : 'Pending Allotment') as EvaluationStatus,
+              details: `Evaluator unallotted: removed from Course Packet ${existingPkt.packetNumber}`,
+              marks: rec.marks,
+              grade: rec.grade,
             });
+            const updatedItem: CourseEvaluationRecord = {
+              ...rec,
+              evaluatorId: null,
+              evaluatorCode: null,
+              evaluatorName: null,
+              Allotted_Evaluator: 'Unallotted',
+              allottedEvaluator: 'Unallotted',
+              allottedDate: null,
+              allottedBy: null,
+              status: (rec.isLocked
+                ? 'Marks Locked'
+                : rec.marks !== null
+                ? 'Evaluated'
+                : 'Pending Allotment') as EvaluationStatus,
+              statusHistory: [...(rec.statusHistory || []), unallotTrans],
+              updatedAt: now,
+            };
+            affectedUnallottedRecords.push(updatedItem);
+            return updatedItem;
           }
 
-          if (changed) {
-            try {
-              localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(updated));
-            } catch {}
-            return updated;
-          }
-          return prev;
+          return rec;
         });
 
-        // Sync newly allotted scripts with Google Sheets via batch mutation
+        // Check if any assigned script was missing from courseEvaluations
+        if (assignedSet.size > 0) {
+          effectiveEnrollments.forEach((rawE) => {
+            const normE = normalizeDiagnosticEnrollment(rawE);
+            if (!normE || matchedEnrs.has(normE)) return;
+
+            const matchingIntake = intakes.find(
+              (i) => normalizeDiagnosticEnrollment(i.enrollmentNo) === normE
+            );
+            const candName =
+              matchingIntake?.studentName || (matchingIntake as any)?.candidateName || `Candidate ${normE}`;
+            const prog =
+              matchingIntake?.programmeCode ||
+              (matchingIntake as any)?.programme ||
+              existingPkt.programmeCode ||
+              'IGNOU';
+            const subId = `SUB_${normE}_${normCourse.replace(/[^A-Za-z0-9]/g, '')}_${(existingPkt.session || currentSession).replace(/\s+/g, '')}`;
+
+            const newRec: CourseEvaluationRecord = {
+              id: subId,
+              subId,
+              Sub_ID: subId,
+              submissionKey: subId,
+              intakeId: matchingIntake?.id || `intake-${normE}`,
+              tokenNo: matchingIntake?.tokenNo || `TOK-${normE.slice(-4)}`,
+              enrollmentNo: normE,
+              studentName: candName,
+              candidateName: candName,
+              programmeCode: prog,
+              courseCode: existingPkt.courseCode,
+              session: existingPkt.session || currentSession,
+              componentType: 'Assignment',
+              isPractical: false,
+              marks: null,
+              grade: null,
+              gradeLabel: null,
+              status: ev || effectiveEvaluatorId ? 'Allotted' : 'Pending Allotment',
+              evaluatorId: ev ? ev.id : effectiveEvaluatorId || null,
+              evaluatorCode: ev ? ev.evaluatorCode : null,
+              evaluatorName: ev ? ev.evaluatorName || ev.name : null,
+              Allotted_Evaluator: evalDisplayName || 'Unallotted',
+              allottedEvaluator: evalDisplayName || 'Unallotted',
+              allottedDate: ev || effectiveEvaluatorId ? dateStr : null,
+              allottedBy: ev || effectiveEvaluatorId ? allottedBy : null,
+              isLocked: false,
+              lockedAt: null,
+              lockedBy: null,
+              submissionDate: dateStr,
+              receiptDate: dateStr,
+              updatedAt: now,
+              Session: existingPkt.session || currentSession,
+              Enrollment_No: normE,
+              Candidate_Name: candName,
+              Programme: prog,
+              Course_Code: existingPkt.courseCode,
+              Marks: null,
+              Status: ev || effectiveEvaluatorId ? 'Allotted' : 'Pending Allotment',
+              Submission_Date: dateStr,
+              submissionMode: 'In-Person (Desk)',
+            };
+            changed = true;
+            affectedAllottedRecords.push(newRec);
+            nextEvals.push(newRec);
+            matchedEnrs.add(normE);
+          });
+        }
+
+        if (changed) {
+          setCourseEvaluations(nextEvals);
+          try {
+            localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(nextEvals));
+            localStorage.setItem('ignou_sc2033_ledger', JSON.stringify(nextEvals));
+          } catch {}
+        }
+
+        // Sync newly allotted/re-allotted scripts with Google Sheets via batch mutation
         if (affectedAllottedRecords.length > 0) {
           const batchPayload = affectedAllottedRecords.map((rec) => {
             const cleanEnr = normalizeDiagnosticEnrollment(rec.enrollmentNo || rec.Enrollment_No);
@@ -6769,9 +7067,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const canonicalKey = normalizeAssignmentKey(rec.id, cleanEnr, cleanCourse, recSess);
 
             logEvaluatorSync({
-              source: 'Packet Dispatch',
-              action: (ev || effectiveEvaluatorId) ? 'ALLOT' : 'UNALLOT',
-              evaluatorId: ev ? ev.id : (effectiveEvaluatorId || null),
+              source: options?.source === 'Evaluation Master' ? 'Evaluation Master' : 'Packet Dispatch',
+              action: ev || effectiveEvaluatorId ? 'ALLOT' : 'UNALLOT',
+              evaluatorId: ev ? ev.id : effectiveEvaluatorId || null,
               evaluatorName: evalDisplayName || 'Unallotted',
               evaluatorCode: ev?.evaluatorCode,
               assignmentId: canonicalKey || rec.id,
@@ -6780,7 +7078,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               courseCode: cleanCourse,
               session: recSess,
               status: 'DISPATCHED',
-              details: `Packet updated (${currentPkt.packetNumber}): Allotted to ${evalDisplayName || 'Unallotted'}`,
+              details: `Packet ${existingPkt.packetNumber} ${isReallotment ? 're-allotted' : 'updated'}: ${evalDisplayName || 'Unallotted'}${reasonSummary ? ` (${reasonSummary})` : ''}`,
             });
 
             return {
@@ -6789,10 +7087,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               enrollmentNo: cleanEnr,
               courseCode: cleanCourse,
               session: recSess,
-              evaluatorId: ev ? ev.id : (effectiveEvaluatorId || ''),
-              evaluatorName: ev ? (ev.evaluatorName || ev.name) : (evalDisplayName || 'Unallotted'),
+              evaluatorId: ev ? ev.id : effectiveEvaluatorId || '',
+              evaluatorName: ev ? ev.evaluatorName || ev.name : evalDisplayName || 'Unallotted',
               evaluatorCode: ev ? ev.evaluatorCode : '',
               Allotted_Evaluator: evalDisplayName || 'Unallotted',
+              allowInsert: false,
             };
           });
 
@@ -6820,7 +7119,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }).catch((err) => console.warn(err));
 
             logEvaluatorSync({
-              source: 'Packet Dispatch',
+              source: options?.source === 'Evaluation Master' ? 'Evaluation Master' : 'Packet Dispatch',
               action: 'UNALLOT',
               evaluatorId: null,
               evaluatorName: 'Unallotted',
@@ -6831,13 +7130,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               courseCode: cleanCourse,
               session: recSess,
               status: 'DISPATCHED',
-              details: `Script removed from packet (${currentPkt.packetNumber}): Unallotted`,
+              details: `Script removed from packet (${existingPkt.packetNumber}): Unallotted`,
             });
+          });
+        }
+
+        if (isReallotment && (ev || effectiveEvaluatorId)) {
+          logAuditEvent({
+            action: 'EVALUATOR_REALLOTTED',
+            category: 'MARKS_EVALUATION',
+            actor:
+              currentRole === 'ADMIN'
+                ? `${settings.coordinatorName || 'Coordinator'} (Admin)`
+                : 'Desk Official',
+            role: currentRole,
+            session: existingPkt.session || currentSession,
+            targetIdentifier: existingPkt.packetNumber,
+            summary: `Re-allotted Packet ${existingPkt.packetNumber} (${existingPkt.courseCode}, ${affectedAllottedRecords.length} script${affectedAllottedRecords.length === 1 ? '' : 's'}) from ${prevEvalDisplay || 'Unassigned'} to ${evalDisplayName}${reasonSummary ? ` — ${reasonSummary}` : ''}${lockedOverrideCount > 0 ? ` [${lockedOverrideCount} locked override]` : ''}`,
+            status: 'SUCCESS',
+            details: {
+              source: options?.source || 'Course Packets Ledger',
+              packetNumber: existingPkt.packetNumber,
+              courseCode: existingPkt.courseCode,
+              previousEvaluator: prevEvalDisplay,
+              newEvaluatorCode: ev?.evaluatorCode,
+              newEvaluatorName: ev ? ev.evaluatorName || ev.name : evalDisplayName,
+              reason: reasonText || undefined,
+              customNote: customNoteText || undefined,
+              lockedOverrideCount,
+              affectedCount: affectedAllottedRecords.length,
+            },
           });
         }
       }
     },
-    [packets, evaluators, currentSession, currentRole, postAllotEvaluator, logEvaluatorSync, intakes]
+    [
+      packets,
+      courseEvaluations,
+      evaluators,
+      currentSession,
+      currentRole,
+      settings.coordinatorName,
+      postAllotEvaluator,
+      logEvaluatorSync,
+      logAuditEvent,
+      intakes,
+    ]
   );
 
   const deletePacket = useCallback(
