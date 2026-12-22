@@ -25,6 +25,7 @@ import { StudyCentreHomePage } from './components/StudyCentreHomePage';
 import { QuickActionBar } from './components/QuickActionBar';
 import { Toast } from './components/Toast';
 import { SheetsSyncRetryModal } from './components/SheetsSyncRetryModal';
+import { ProjectWorkView } from './projectWork/ProjectWorkView';
 
 interface DashboardContentProps {
   onViewHome: () => void;
@@ -47,10 +48,14 @@ const DashboardContent: React.FC<DashboardContentProps> = ({ onViewHome }) => {
     fetchAllData();
   }, []);
 
-  // Ensure restricted tabs are redirected in desk mode (Allow only INTAKE_DESK & EVALUATION_MASTER)
+  // Ensure restricted tabs are redirected in desk mode (Allow INTAKE_DESK, EVALUATION_MASTER & PROJECT_WORK)
   useEffect(() => {
     if (!isAdmin || userRole === 'desk' || isUrlLockedDeskMode) {
-      if (activeTab !== 'INTAKE_DESK' && activeTab !== 'EVALUATION_MASTER') {
+      if (
+        activeTab !== 'INTAKE_DESK' &&
+        activeTab !== 'EVALUATION_MASTER' &&
+        activeTab !== 'PROJECT_WORK'
+      ) {
         setActiveTab('INTAKE_DESK');
       }
     }
@@ -93,9 +98,11 @@ const DashboardContent: React.FC<DashboardContentProps> = ({ onViewHome }) => {
               {isAdmin && activeTab === 'INTEGRITY_AUDIT' && <IntegrityAuditView />}
               {isAdmin && activeTab === 'AUDIT_TRAIL' && <AuditTrail />}
               {isAdmin && activeTab === 'SETTINGS' && <SystemSettingsView />}
+              {activeTab === 'PROJECT_WORK' && <ProjectWorkView />}
               {/* Fallback to Intake Desk if activeTab is unrecognized or unauthorized */}
               {activeTab !== 'INTAKE_DESK' &&
                activeTab !== 'EVALUATION_MASTER' &&
+               activeTab !== 'PROJECT_WORK' &&
                (!isAdmin || ![
                  'SUBMISSIONS_TRACKER', 'INTAKE_REGISTER', 'SED_AWARD_SHEETS',
                  'MARKS_ENTRY', 'COURSE_LEDGER', 'EVALUATORS',

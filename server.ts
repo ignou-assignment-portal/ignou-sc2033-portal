@@ -1301,6 +1301,316 @@ app.post("/api/github-push", async (req, res) => {
   }
 });
 
+// ============================================================================
+// STANDALONE MODULE: Project Work Records (Isolated Tab: Project_Records)
+// Does NOT modify /api/sheets or any existing store keys / sheet tabs.
+// ============================================================================
+const PROJECT_RECORDS_HEADERS = [
+  "Sl. No.",
+  "Name",
+  "Enrollment Number",
+  "Title of the Project",
+  "Supervisor Name",
+  "Date of Synopsis Approval Received (DD/MM/YYYY)",
+  "Synopsis Given to Learner",
+  "Final Project Submission",
+  "Result",
+  "Supervisor Remuneration",
+  "Remarks",
+  "Last Updated",
+];
+
+function resolveSafeProjectsScriptUrl(input?: string): string {
+  if (!input || !String(input).trim()) return SCRIPT_URL;
+  const trimmed = String(input).trim();
+  if (/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[A-Za-z0-9_-]{20,}$/.test(trimmed)) {
+    return `https://script.google.com/macros/s/${trimmed}/exec`;
+  }
+  return SCRIPT_URL;
+}
+
+function normalizeProjectEnr(val: any): string {
+  return String(val || "").trim().toUpperCase().replace(/\s+/g, "");
+}
+
+function formatServerIndianTimestamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function mapRawProjectRow(row: any, fallbackIndex: number) {
+  const slRaw = row?.slNo ?? row?.["Sl. No."] ?? fallbackIndex + 1;
+  const slNum = Number(slRaw);
+  return {
+    slNo: Number.isFinite(slNum) && slNum > 0 ? slNum : fallbackIndex + 1,
+    name: String(row?.name ?? row?.["Name"] ?? "").trim(),
+    enrollmentNumber: normalizeProjectEnr(
+      row?.enrollmentNumber ?? row?.["Enrollment Number"] ?? row?.enrollmentNo ?? ""
+    ),
+    projectTitle: String(row?.projectTitle ?? row?.["Title of the Project"] ?? "").trim(),
+    supervisorName: String(row?.supervisorName ?? row?.["Supervisor Name"] ?? "").trim(),
+    synopsisApprovalDate: String(
+      row?.synopsisApprovalDate ??
+        row?.["Date of Synopsis Approval Received (DD/MM/YYYY)"] ??
+        ""
+    ).trim(),
+    synopsisGiven: String(
+      row?.synopsisGiven ?? row?.["Synopsis Given to Learner"] ?? "Pending"
+    ).trim() || "Pending",
+    finalProjectSubmission: String(
+      row?.finalProjectSubmission ?? row?.["Final Project Submission"] ?? "Pending"
+    ).trim() || "Pending",
+    result: String(row?.result ?? row?.["Result"] ?? "Pending").trim() || "Pending",
+    supervisorRemuneration: String(
+      row?.supervisorRemuneration ?? row?.["Supervisor Remuneration"] ?? "Pending"
+    ).trim() || "Pending",
+    remarks: String(row?.remarks ?? row?.["Remarks"] ?? "").trim(),
+    lastUpdated: String(row?.lastUpdated ?? row?.["Last Updated"] ?? "").trim(),
+    programmeCode: row?.programmeCode ? String(row.programmeCode).trim() : undefined,
+    session: row?.session ? String(row.session).trim() : undefined,
+  };
+}
+
+app.get("/api/projects", async (req, res) => {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  const baseUrl = resolveSafeProjectsScriptUrl(req.query.scriptUrl as string | undefined);
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  const targetUrl = `${baseUrl}${sep}action=getProjects&_t=${Date.now()}`;
+
+  const store = loadStore();
+  const localRecords: any[] = Array.isArray(store.projectRecords) ? store.projectRecords : [];
+
+  try {
+    const remoteRes = await fetch(targetUrl, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+      },
+      cache: "no-store",
+      redirect: "follow",
+      signal: AbortSignal.timeout(20000),
+    });
+
+    const text = await remoteRes.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return res.status(200).json({
+        status: "fallback",
+        remoteSynced: false,
+        handlerMissing: true,
+        sheetTab: "Project_Records",
+        headers: PROJECT_RECORDS_HEADERS,
+        message: "Apps Script returned non-JSON for action=getProjects. Using local Project_Records cache.",
+        records: localRecords,
+      });
+    }
+
+    const remoteRows =
+      Array.isArray(json?.records)
+        ? json.records
+        : Array.isArray(json?.projects)
+        ? json.projects
+        : Array.isArray(json?.projectRecords)
+        ? json.projectRecords
+        : Array.isArray(json?.Project_Records)
+        ? json.Project_Records
+        : null;
+
+    if (remoteRows !== null) {
+      const normalizedRemote = remoteRows
+        .map((r: any, idx: number) => mapRawProjectRow(r, idx))
+        .filter((r: any) => r.enrollmentNumber || r.name);
+
+      // Persist latest mirror in isolated store.projectRecords
+      const freshStore = loadStore();
+      freshStore.projectRecords = normalizedRemote;
+      saveStore(freshStore);
+
+      return res.json({
+        status: "success",
+        remoteSynced: true,
+        handlerMissing: false,
+        sheetTab: "Project_Records",
+        headers: PROJECT_RECORDS_HEADERS,
+        records: normalizedRemote,
+      });
+    }
+
+    // Apps Script responded with JSON from default doGet (no getProjects handler yet)
+    return res.status(200).json({
+      status: "fallback",
+      remoteSynced: false,
+      handlerMissing: true,
+      sheetTab: "Project_Records",
+      headers: PROJECT_RECORDS_HEADERS,
+      message:
+        "Connected Apps Script does not expose action=getProjects yet. Deploy the Project_Records snippet to enable live Google Sheets sync.",
+      records: localRecords,
+    });
+  } catch (err: any) {
+    return res.status(200).json({
+      status: "fallback",
+      remoteSynced: false,
+      handlerMissing: false,
+      sheetTab: "Project_Records",
+      headers: PROJECT_RECORDS_HEADERS,
+      message: err?.message || "Could not reach Google Apps Script. Using local Project_Records cache.",
+      records: localRecords,
+    });
+  }
+});
+
+app.post("/api/projects", async (req, res) => {
+  const { scriptUrl, record } = req.body || {};
+  const payloadRecord = record || req.body || {};
+
+  const enrollmentNumber = normalizeProjectEnr(
+    payloadRecord.enrollmentNumber ?? payloadRecord["Enrollment Number"]
+  );
+  const name = String(payloadRecord.name ?? payloadRecord["Name"] ?? "").trim();
+
+  if (!enrollmentNumber || !name) {
+    return res.status(400).json({
+      status: "error",
+      message: "Enrollment Number and Name are required.",
+    });
+  }
+
+  const nowTs = formatServerIndianTimestamp();
+  const store = loadStore();
+  const existingList: any[] = Array.isArray(store.projectRecords) ? [...store.projectRecords] : [];
+  const existingIdx = existingList.findIndex(
+    (r) => normalizeProjectEnr(r.enrollmentNumber) === enrollmentNumber
+  );
+
+  const nextSlNo =
+    existingIdx >= 0
+      ? Number(existingList[existingIdx].slNo) || existingIdx + 1
+      : existingList.reduce((max, r) => Math.max(max, Number(r.slNo) || 0), 0) + 1;
+
+  const savedRecord = {
+    slNo: nextSlNo,
+    name,
+    enrollmentNumber,
+    projectTitle: String(payloadRecord.projectTitle ?? payloadRecord["Title of the Project"] ?? "").trim(),
+    supervisorName: String(payloadRecord.supervisorName ?? payloadRecord["Supervisor Name"] ?? "").trim(),
+    synopsisApprovalDate: String(
+      payloadRecord.synopsisApprovalDate ??
+        payloadRecord["Date of Synopsis Approval Received (DD/MM/YYYY)"] ??
+        ""
+    ).trim(),
+    synopsisGiven: String(payloadRecord.synopsisGiven ?? "Pending").trim() || "Pending",
+    finalProjectSubmission:
+      String(payloadRecord.finalProjectSubmission ?? "Pending").trim() || "Pending",
+    result: String(payloadRecord.result ?? "Pending").trim() || "Pending",
+    supervisorRemuneration:
+      String(payloadRecord.supervisorRemuneration ?? "Pending").trim() || "Pending",
+    remarks: String(payloadRecord.remarks ?? "").trim(),
+    lastUpdated: nowTs,
+    programmeCode: payloadRecord.programmeCode ? String(payloadRecord.programmeCode).trim() : undefined,
+    session: payloadRecord.session ? String(payloadRecord.session).trim() : undefined,
+  };
+
+  if (existingIdx >= 0) {
+    existingList[existingIdx] = savedRecord;
+  } else {
+    existingList.push(savedRecord);
+  }
+
+  store.projectRecords = existingList;
+  saveStore(store);
+
+  const targetUrl = resolveSafeProjectsScriptUrl(scriptUrl);
+  try {
+    const remoteRes = await fetch(targetUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "saveProject",
+        sheetTab: "Project_Records",
+        record: savedRecord,
+      }),
+      redirect: "follow",
+      signal: AbortSignal.timeout(20000),
+    });
+
+    const text = await remoteRes.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return res.status(200).json({
+        status: "saved_local",
+        remoteSynced: false,
+        handlerMissing: true,
+        operation: existingIdx >= 0 ? "updated" : "created",
+        message: "Saved locally. Apps Script did not confirm action=saveProject yet.",
+        record: savedRecord,
+        records: existingList,
+      });
+    }
+
+    const ok =
+      json?.status === "success" &&
+      (json?.sheetTab === "Project_Records" ||
+        json?.action === "saveProject" ||
+        Boolean(json?.record));
+
+    if (ok) {
+      const mergedRemoteRecord = json?.record
+        ? mapRawProjectRow(json.record, savedRecord.slNo - 1)
+        : savedRecord;
+      if (existingIdx >= 0) {
+        existingList[existingIdx] = mergedRemoteRecord;
+      } else {
+        existingList[existingList.length - 1] = mergedRemoteRecord;
+      }
+      store.projectRecords = existingList;
+      saveStore(store);
+
+      return res.json({
+        status: "success",
+        remoteSynced: true,
+        handlerMissing: false,
+        operation: existingIdx >= 0 ? "updated" : "created",
+        message: `Project record ${existingIdx >= 0 ? "updated" : "saved"} in Project_Records.`,
+        record: mergedRemoteRecord,
+        records: existingList,
+      });
+    }
+
+    return res.status(200).json({
+      status: "saved_local",
+      remoteSynced: false,
+      handlerMissing: true,
+      operation: existingIdx >= 0 ? "updated" : "created",
+      message:
+        json?.message ||
+        "Saved locally. Add action=saveProject handler to Apps Script to sync to Project_Records.",
+      record: savedRecord,
+      records: existingList,
+    });
+  } catch (err: any) {
+    return res.status(200).json({
+      status: "saved_local",
+      remoteSynced: false,
+      handlerMissing: false,
+      operation: existingIdx >= 0 ? "updated" : "created",
+      message: `Saved locally (${err?.message || "network timeout"}). Will sync once Apps Script is reachable.`,
+      record: savedRecord,
+      records: existingList,
+    });
+  }
+});
+
 async function startServer() {
   // Vite development middleware or static production serving
   if (process.env.NODE_ENV !== "production") {

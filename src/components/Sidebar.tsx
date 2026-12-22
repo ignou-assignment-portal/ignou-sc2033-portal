@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   CheckCircle2,
   ChevronRight,
+  FolderKanban,
 } from 'lucide-react';
 import { InstitutionalSeal } from './InstitutionalSeal';
 
@@ -35,7 +36,8 @@ export type TabType =
   | 'REMUNERATION'
   | 'INTEGRITY_AUDIT'
   | 'AUDIT_TRAIL'
-  | 'SETTINGS';
+  | 'SETTINGS'
+  | 'PROJECT_WORK';
 
 export interface SidebarProps {
   activeTab: TabType;
@@ -68,10 +70,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     syncStatus,
   } = useApp();
 
-  // Guard against navigating to unauthorized tabs in Desk Official mode (Allow only Stages 1 & 2)
+  // Guard against navigating to unauthorized tabs in Desk Official mode (Allow Stages 1, 2 & Project Work)
   React.useEffect(() => {
     if (!isAdmin || userRole === 'desk' || isUrlLockedDeskMode) {
-      if (activeTab !== 'INTAKE_DESK' && activeTab !== 'EVALUATION_MASTER') {
+      if (
+        activeTab !== 'INTAKE_DESK' &&
+        activeTab !== 'EVALUATION_MASTER' &&
+        activeTab !== 'PROJECT_WORK'
+      ) {
         setActiveTab('INTAKE_DESK');
       }
     }
@@ -425,6 +431,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   );
                 })}
             </div>
+          </div>
+
+          {/* STANDALONE MODULE: Project Work Records (Accessible to Coordinator & Desk Official) */}
+          <div className="pt-2">
+            {!isSidebarCollapsed && (
+              <div className="px-2 pb-1.5 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                <span>Project Work</span>
+              </div>
+            )}
+            <button
+              id="sidebar-project-work-btn"
+              type="button"
+              onClick={() => {
+                setActiveTab('PROJECT_WORK');
+                if (window.innerWidth < 768) {
+                  setIsSidebarHidden(true);
+                }
+              }}
+              className={`group w-full flex items-center rounded-xl transition-all cursor-pointer relative ${
+                isSidebarCollapsed ? 'justify-center p-3' : 'px-3 py-2 justify-between'
+              } ${
+                activeTab === 'PROJECT_WORK'
+                  ? 'bg-indigo-950 text-white shadow-xs font-bold'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950 font-medium'
+              }`}
+              title="Project Work"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderKanban
+                  className={`w-4 h-4 shrink-0 transition-colors ${
+                    activeTab === 'PROJECT_WORK'
+                      ? 'text-amber-300'
+                      : 'text-slate-500 group-hover:text-indigo-600'
+                  }`}
+                />
+                {!isSidebarCollapsed && (
+                  <span className="text-xs truncate">Project Work</span>
+                )}
+              </div>
+            </button>
           </div>
 
           {/* SECTION 2: OPERATIONAL REGISTERS & TRACKING (Coordinator / Admin Only) */}
