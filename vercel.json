@@ -17,6 +17,14 @@
       "destination": "/api/sheets.js"
     },
     {
+      "source": "/api/projects",
+      "destination": "/api/projects.js"
+    },
+    {
+      "source": "/api/projects/(.*)",
+      "destination": "/api/projects.js"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },
