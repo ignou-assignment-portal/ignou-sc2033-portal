@@ -51,12 +51,59 @@ function saveStore(data: any) {
 const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwb-LmuQ2TiUQEGmdWKZAKd9jB9hxeIESL4i-F0h-NwSba8BEbdTaqhato_9aWeXlxy/exec";
 
 const getTargetAppsScriptUrl = (input?: string) => {
-  const urlOrId = input || SCRIPT_URL;
+  const urlOrId = String(input || SCRIPT_URL).trim();
+  if (!urlOrId) return SCRIPT_URL;
   if (urlOrId.startsWith("http://") || urlOrId.startsWith("https://")) {
-    return urlOrId;
+    try {
+      const parsed = new URL(urlOrId);
+      const allowedHosts = ["script.google.com", "script.googleusercontent.com"];
+      if (parsed.protocol === "https:" && allowedHosts.includes(parsed.hostname.toLowerCase())) {
+        return parsed.toString();
+      }
+      console.warn(`[Proxy] Rejected non-Apps-Script URL host: ${parsed.hostname}`);
+      return SCRIPT_URL;
+    } catch {
+      return SCRIPT_URL;
+    }
   }
-  return `https://script.google.com/macros/s/${urlOrId}/exec`;
+  const safeId = urlOrId.replace(/[^A-Za-z0-9_-]/g, "");
+  return safeId ? `https://script.google.com/macros/s/${safeId}/exec` : SCRIPT_URL;
 };
+
+function extractAppsScriptErrorMessage(rawText: string, httpStatus: number): string {
+  const stripped = String(rawText || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (httpStatus === 404) {
+    return "Apps Script Web App returned 404 (deployment not found). Deploy a New version in Google Apps Script.";
+  }
+
+  const refMatch = stripped.match(/(ReferenceError|TypeError|SyntaxError|Exception|Error)[^.\n]{0,200}/i);
+  if (refMatch && refMatch[0]) {
+    return refMatch[0].trim().slice(0, 260);
+  }
+  if (stripped) {
+    return stripped.slice(0, 240);
+  }
+  return `Google Apps Script returned HTTP ${httpStatus} non-JSON response.`;
+}
+
+function normalizeMarkComparable(val: any): string {
+  if (val === undefined || val === null) return "";
+  const s = String(val).trim();
+  if (s === "" || s === "—" || s === "-") return "";
+  const n = Number(s);
+  return Number.isNaN(n) ? s : String(n);
+}
 
 app.use(express.json({ limit: "10mb" }));
 
@@ -681,17 +728,36 @@ app.get("/api/sheets", async (req, res) => {
           if (local) {
             const hasRemoteEval = r.Allotted_Evaluator && r.Allotted_Evaluator !== 'Unallotted' && String(r.Allotted_Evaluator).trim() !== '';
             const hasLocalEval = local.Allotted_Evaluator && local.Allotted_Evaluator !== 'Unallotted' && String(local.Allotted_Evaluator).trim() !== '';
-            const hasRemoteMarks = r.Marks !== undefined && r.Marks !== null && r.Marks !== '';
-            const hasLocalMarks = local.Marks !== undefined && local.Marks !== null && local.Marks !== '';
+            const remoteMarkNorm = normalizeMarkComparable(r.Marks);
+            const localMarkNorm = normalizeMarkComparable(local.Marks);
+            const hasRemoteMarks = remoteMarkNorm !== '';
+            const hasLocalMarks = localMarkNorm !== '';
+
+            // Preserve intentional local marks edits/clears until Google Sheets confirms the exact value
+            let keepLocalMarks = false;
+            if (local.pendingMarksSync === true) {
+              const pendingNorm = normalizeMarkComparable(local.pendingMarksValue);
+              if (remoteMarkNorm === pendingNorm) {
+                // Google Sheets caught up — clear pending marker
+                local.pendingMarksSync = false;
+                delete local.pendingMarksValue;
+                delete local.pendingMarksCleared;
+              } else {
+                keepLocalMarks = true;
+              }
+            } else if (!hasRemoteMarks && hasLocalMarks) {
+              keepLocalMarks = true;
+            }
 
             return {
               ...r,
               Allotted_Evaluator: (!hasRemoteEval && hasLocalEval) ? local.Allotted_Evaluator : r.Allotted_Evaluator,
               Evaluator_Code: (!hasRemoteEval && hasLocalEval) ? (local.Evaluator_Code || '') : r.Evaluator_Code,
-              Marks: (!hasRemoteMarks && hasLocalMarks) ? local.Marks : r.Marks,
-              Grade: (!hasRemoteMarks && hasLocalMarks) ? local.Grade : r.Grade,
-              Status: (!hasRemoteMarks && hasLocalMarks) ? local.Status : ((!hasRemoteEval && hasLocalEval) ? 'Allotted' : r.Status),
-              Is_Locked: (!hasRemoteMarks && hasLocalMarks && local.Is_Locked) ? local.Is_Locked : r.Is_Locked,
+              Marks: keepLocalMarks ? local.Marks : r.Marks,
+              Grade: keepLocalMarks ? local.Grade : r.Grade,
+              Status: keepLocalMarks ? local.Status : ((!hasRemoteEval && hasLocalEval) ? 'Allotted' : r.Status),
+              Is_Locked: keepLocalMarks ? (local.Is_Locked || r.Is_Locked) : r.Is_Locked,
+              pendingMarksSync: keepLocalMarks && local.pendingMarksSync === true ? true : undefined,
             };
           }
           return r;
@@ -790,17 +856,16 @@ app.post("/api/sheets", async (req, res) => {
           });
         }
       } catch {
-        // Non-JSON response (e.g. 404 Google Drive page or HTML landing)
+        // Non-JSON response (e.g., Apps Script ReferenceError HTML page or 404 landing)
+        const extractedError = extractAppsScriptErrorMessage(text, pingResponse.status);
         return res.json({
-          status: "fallback",
+          status: "error",
           action: "PING",
           reachable: false,
           latencyMs,
           httpStatus: pingResponse.status,
-          message: pingResponse.status === 404
-            ? "Remote Web App returned 404 (File does not exist). Deploy the updated Code.gs in Google Apps Script and choose 'New version'."
-            : `Remote endpoint returned HTTP ${pingResponse.status} HTML. Operating safely in local storage fallback mode with zero data loss.`,
-          localMode: true,
+          message: extractedError,
+          localMode: false,
           sheets: ["Intake_Register", "Course_Ledger", "Evaluators_Master"],
         });
       }
@@ -1016,7 +1081,8 @@ app.post("/api/sheets", async (req, res) => {
     }
   }
 
-  // Persist UPDATE_MARKS in local store
+  // Persist UPDATE_MARKS in local store with pending sync marker (protects clears/edits until Sheets confirms)
+  let marksMatchKey: { tSubId: string; tEnr: string; tCourse: string } | null = null;
   if (action === "UPDATE_MARKS" || action === "UPDATE_PRACTICAL_MARKS") {
     try {
       const payload = req.body.payload || req.body;
@@ -1025,8 +1091,10 @@ app.post("/api/sheets", async (req, res) => {
       const tEnr = String(payload.enrollmentNo || "").replace(/^'/, '').trim();
       const tCourse = String(payload.courseCode || "").trim();
       const marksVal = payload.marks !== undefined && payload.marks !== null ? payload.marks : "";
-      const gradeVal = payload.grade || "";
+      const isBlankMark = String(marksVal).trim() === "";
+      const gradeVal = isBlankMark ? "—" : (payload.grade || "");
       const isLocked = Boolean(payload.isLocked);
+      marksMatchKey = { tSubId, tEnr, tCourse };
 
       store.courseLedger = (store.courseLedger || []).map((row: any) => {
         const rowSubId = String(row.Sub_ID || row.subId || "").trim().toUpperCase();
@@ -1037,16 +1105,23 @@ app.post("/api/sheets", async (req, res) => {
                         (tEnr && tCourse && rowEnr === tEnr && courseCodesMatch(rowCourse, tCourse));
 
         if (isMatch) {
+          const fallbackStatus = (row.Allotted_Evaluator && String(row.Allotted_Evaluator).trim().toLowerCase() !== "unallotted")
+            ? "Allotted"
+            : "Pending Allotment";
+          const nextStatus = isLocked ? "Marks Locked" : (isBlankMark ? fallbackStatus : "Evaluated");
           return {
             ...row,
-            Marks: marksVal,
-            marks: marksVal,
+            Marks: isBlankMark ? "" : marksVal,
+            marks: isBlankMark ? "" : marksVal,
             Grade: gradeVal,
             grade: gradeVal,
-            Status: isLocked ? "Marks Locked" : (marksVal !== "" ? "Evaluated" : row.Status || "Allotted"),
-            status: isLocked ? "Marks Locked" : (marksVal !== "" ? "Evaluated" : row.status || "Allotted"),
+            Status: nextStatus,
+            status: nextStatus,
             Is_Locked: isLocked ? "YES" : "NO",
             isLocked: isLocked,
+            pendingMarksSync: true,
+            pendingMarksValue: isBlankMark ? "" : marksVal,
+            pendingMarksCleared: isBlankMark,
             updatedAt: new Date().toISOString(),
           };
         }
@@ -1091,33 +1166,47 @@ app.post("/api/sheets", async (req, res) => {
     const text = await remoteResponse.text();
     try {
       const json = JSON.parse(text);
+      // Clear pendingMarksSync flag only after verified remote Apps Script success JSON
+      if (marksMatchKey && json && json.status === "success") {
+        try {
+          const store = loadStore();
+          const { tSubId, tEnr, tCourse } = marksMatchKey;
+          store.courseLedger = (store.courseLedger || []).map((row: any) => {
+            const rowSubId = String(row.Sub_ID || row.subId || "").trim().toUpperCase();
+            const rowEnr = String(row.Enrollment_No || row.enrollmentNo || "").replace(/^'/, '').trim();
+            const rowCourse = String(row.Course_Code || row.courseCode || "").trim();
+            const isMatch = (tSubId && (rowSubId === tSubId || rowSubId.includes(tSubId) || tSubId.includes(rowSubId))) ||
+                            (tEnr && tCourse && rowEnr === tEnr && courseCodesMatch(rowCourse, tCourse));
+            if (isMatch && row.pendingMarksSync) {
+              const { pendingMarksSync, pendingMarksValue, pendingMarksCleared, ...clean } = row;
+              return clean;
+            }
+            return row;
+          });
+          saveStore(store);
+        } catch {}
+      }
       return res.json(json);
     } catch {
-      // Return structured fallback response based on the action
-      if (action === "GENERATE_SED_PDF" || action === "GENERATE_CLAIM_PDF") {
-        return res.json({
-          status: "success",
-          action,
-          message: "Remote PDF generator executed. Fallback document link generated.",
-          downloadUrl: null,
-        });
-      }
-
+      // Never mask Apps Script HTML errors (e.g. ReferenceError) as fake success
+      const extractedError = extractAppsScriptErrorMessage(text, remoteResponse.status);
+      console.error(`[Proxy POST Non-JSON Error for ${action}]: ${extractedError}`);
       return res.json({
-        status: "success",
+        status: "error",
         action,
-        saved: true,
-        message: "Action recorded successfully in local store.",
+        saved: false,
+        httpStatus: remoteResponse.status,
+        message: extractedError,
       });
     }
   } catch (error: any) {
     console.error(`[Proxy POST Error for ${action}]:`, error.message);
     return res.json({
-      status: "fallback",
+      status: "error",
       action,
-      saved: true,
+      saved: false,
       error: error.message,
-      message: "Synced to local queue (remote script offline).",
+      message: error.message || "Could not reach Google Apps Script.",
     });
   }
 });

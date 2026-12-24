@@ -6464,6 +6464,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       });
 
+      // Track pending local marks edit or clear so refreshes keep cleared/edited values until Sheets confirms
+      const pendingKeySub = String(subKey || evaluationId || '').trim().toUpperCase();
+      const pendingKeyComp = `${String(updatedEnr || '').replace(/^'/, '').trim()}_${String(updatedCourse || '').trim().toUpperCase()}`;
+      const PENDING_MARKS_STORAGE_KEY = 'ignou_sc2033_pending_marks_sync';
+      try {
+        const rawPending = localStorage.getItem(PENDING_MARKS_STORAGE_KEY);
+        const pendingMap = rawPending ? JSON.parse(rawPending) : {};
+        const entry = {
+          marks: cleanMarks,
+          grade: cleanMarks === null ? '—' : gradeInfo.grade,
+          gradeLabel: cleanMarks === null ? 'Pending' : gradeInfo.label,
+          status: newStatus,
+          isLocked: Boolean(targetRec.isLocked),
+          updatedAt: now,
+        };
+        if (pendingKeySub) pendingMap[pendingKeySub] = entry;
+        if (pendingKeyComp && pendingKeyComp !== '_') pendingMap[pendingKeyComp] = entry;
+        localStorage.setItem(PENDING_MARKS_STORAGE_KEY, JSON.stringify(pendingMap));
+      } catch {}
+
       try {
         const res = await postUpdateMarks({
           subId: subKey || evaluationId,
@@ -6479,6 +6499,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           statusHistory: nextHistory,
         });
         const ok = res.status === 'success';
+        if (ok) {
+          try {
+            const rawPending = localStorage.getItem(PENDING_MARKS_STORAGE_KEY);
+            if (rawPending) {
+              const pendingMap = JSON.parse(rawPending);
+              if (pendingKeySub) delete pendingMap[pendingKeySub];
+              if (pendingKeyComp) delete pendingMap[pendingKeyComp];
+              localStorage.setItem(PENDING_MARKS_STORAGE_KEY, JSON.stringify(pendingMap));
+            }
+          } catch {}
+        }
         return {
           ok,
           message:
@@ -8206,35 +8237,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           });
 
-          // Merge into completeCleanLedger without losing allotments
-          const mergedCleanLedger = (completeCleanLedger as any[]).map((c: any) => {
-            const hasRemoteAllotment = c.evaluatorId || (c.Allotted_Evaluator && c.Allotted_Evaluator !== 'Unallotted' && String(c.Allotted_Evaluator).trim() !== '');
-            if (hasRemoteAllotment) return c;
+          // Preserve pending local marks edits & blank clears across refreshes until Google Sheets confirms
+          let pendingMarksMap: Record<string, any> = {};
+          let pendingMarksDirty = false;
+          try {
+            const rawPending = localStorage.getItem('ignou_sc2033_pending_marks_sync');
+            if (rawPending) pendingMarksMap = JSON.parse(rawPending);
+          } catch {}
 
+          const normComparable = (v: any) => {
+            if (v === undefined || v === null) return '';
+            const s = String(v).trim();
+            if (s === '' || s === '—' || s === '-') return '';
+            const n = Number(s);
+            return Number.isNaN(n) ? s : String(n);
+          };
+
+          // Merge into completeCleanLedger without losing allotments or pending marks/clears
+          const mergedCleanLedger = (completeCleanLedger as any[]).map((c: any) => {
             const sId = String(c.subId || c.Sub_ID || c.id || '').trim().toUpperCase();
             const enr = normalizeDiagnosticEnrollment(c.enrollmentNo || c.Enrollment_No);
             const course = normalizeDiagnosticCourse(c.courseCode || c.Course_Code);
             const sess = norm(c.session || c.Session || '');
+            const rawCourseUpper = String(c.courseCode || c.Course_Code || '').trim().toUpperCase();
+            const compKey = `${enr}_${rawCourseUpper}`;
 
-            const localAllot = (sId && existingAllotmentMap.get(`sub_${sId}`)) ||
-              existingAllotmentMap.get(`key_${enr}_${course}_${sess}`) ||
-              existingAllotmentMap.get(`key_${enr}_${course}`);
+            let nextRow = c;
+            const hasRemoteAllotment = c.evaluatorId || (c.Allotted_Evaluator && c.Allotted_Evaluator !== 'Unallotted' && String(c.Allotted_Evaluator).trim() !== '');
+            if (!hasRemoteAllotment) {
+              const localAllot = (sId && existingAllotmentMap.get(`sub_${sId}`)) ||
+                existingAllotmentMap.get(`key_${enr}_${course}_${sess}`) ||
+                existingAllotmentMap.get(`key_${enr}_${course}`);
 
-            if (localAllot) {
-              return {
-                ...c,
-                evaluatorId: localAllot.evaluatorId,
-                evaluatorCode: localAllot.evaluatorCode,
-                evaluatorName: localAllot.evaluatorName,
-                Allotted_Evaluator: localAllot.Allotted_Evaluator,
-                allottedEvaluator: localAllot.Allotted_Evaluator,
-                allottedDate: localAllot.allottedDate,
-                allottedBy: localAllot.allottedBy,
-                status: c.isLocked ? 'Marks Locked' : c.marks !== null ? 'Evaluated' : 'Allotted',
-              };
+              if (localAllot) {
+                nextRow = {
+                  ...nextRow,
+                  evaluatorId: localAllot.evaluatorId,
+                  evaluatorCode: localAllot.evaluatorCode,
+                  evaluatorName: localAllot.evaluatorName,
+                  Allotted_Evaluator: localAllot.Allotted_Evaluator,
+                  allottedEvaluator: localAllot.Allotted_Evaluator,
+                  allottedDate: localAllot.allottedDate,
+                  allottedBy: localAllot.allottedBy,
+                  status: nextRow.isLocked ? 'Marks Locked' : nextRow.marks !== null ? 'Evaluated' : 'Allotted',
+                };
+              }
             }
-            return c;
+
+            const pendingKey = (sId && pendingMarksMap[sId]) ? sId : (pendingMarksMap[compKey] ? compKey : '');
+            if (pendingKey) {
+              const pending = pendingMarksMap[pendingKey];
+              const remoteNorm = normComparable(nextRow.marks ?? nextRow.Marks);
+              const pendingNorm = normComparable(pending.marks);
+              if (remoteNorm === pendingNorm) {
+                delete pendingMarksMap[sId];
+                delete pendingMarksMap[compKey];
+                pendingMarksDirty = true;
+              } else {
+                nextRow = {
+                  ...nextRow,
+                  marks: pending.marks,
+                  Marks: pending.marks,
+                  grade: pending.grade,
+                  Grade: pending.grade,
+                  gradeLabel: pending.gradeLabel || (pending.marks === null ? 'Pending' : nextRow.gradeLabel),
+                  status: pending.status,
+                  Status: pending.status,
+                };
+              }
+            }
+
+            return nextRow;
           });
+
+          if (pendingMarksDirty) {
+            try {
+              localStorage.setItem('ignou_sc2033_pending_marks_sync', JSON.stringify(pendingMarksMap));
+            } catch {}
+          }
 
           const remoteSubIds = new Set(mergedCleanLedger.map((c: any) => String(c.subId || c.Sub_ID || c.id || '').trim()));
           const localPending = (prevEvals || []).filter((loc: any) => {

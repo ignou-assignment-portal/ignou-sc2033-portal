@@ -196,18 +196,35 @@ export async function sendScriptPostWithResponse(
       try {
         responseData = await proxyRes.json();
       } catch {
-        responseData = { status: 'success', saved: true };
+        responseData = {
+          status: 'error',
+          saved: false,
+          message: 'Server proxy returned a non-JSON response.',
+        };
+        return { ok: false, data: responseData, via: 'proxy' };
+      }
+      if (
+        responseData &&
+        (responseData.status === 'error' ||
+          responseData.status === 'fallback' ||
+          responseData.saved === false)
+      ) {
+        return { ok: false, data: responseData, via: 'proxy' };
       }
       if (
         responseData &&
         (responseData.status === 'success' ||
-          responseData.saved ||
-          responseData.message ||
+          responseData.saved === true ||
           responseData.updatedCount !== undefined)
       ) {
         sent = true;
         return { ok: true, data: responseData, via: 'proxy' };
       }
+      return {
+        ok: false,
+        data: responseData || { status: 'error', message: 'Unexpected response from Google Apps Script.' },
+        via: 'proxy',
+      };
     } else if (proxyRes.status === 404 || proxyRes.status === 405) {
       // Static deployment without /api/sheets proxy — safe to call Apps Script directly once
       shouldFallbackDirect = true;
@@ -432,11 +449,12 @@ export async function testAppsScriptConnection(customUrl?: string): Promise<{
     const latencyMs = Date.now() - startTime;
     if (proxyRes.ok) {
       const data = await proxyRes.json();
+      const isOk = data.status === 'success' || data.reachable === true;
       return {
-        success: data.status === 'success' || data.reachable === true,
-        reachable: data.reachable !== false,
+        success: isOk,
+        reachable: isOk && data.reachable !== false,
         latencyMs: data.latencyMs || latencyMs,
-        message: data.message || 'Connected to Google Apps Script Web App.',
+        message: data.message || (isOk ? 'Connected to Google Apps Script Web App.' : 'Apps Script POST health check failed.'),
         sheets: data.sheets || [],
         totalIntakes: data.totalIntakes,
         totalCourseRows: data.totalCourseRows,
@@ -1172,7 +1190,9 @@ export async function postUpdateMarks(
     status: 'error',
     action: 'UPDATE_MARKS',
     data: result.data,
-    message: 'Could not reach Google Sheets — queued locally for retry.',
+    message:
+      result.data?.message ||
+      'Could not reach Google Sheets — queued locally for retry.',
   };
 }
 
@@ -2098,6 +2118,11 @@ function getOrCreateStyledSheet(ss, name, headers, bgColor, textColor) {
 }
 
 function doGet(e) {
+  // Standalone Project Work Records handler (keeps Project_Records working alongside Course_Ledger)
+  if (e && e.parameter && e.parameter.action === "getProjects") {
+    return handleGetProjects_();
+  }
+
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var result = {};
 
@@ -2185,6 +2210,11 @@ function doPost(e) {
 
   var action = body.action || "UNKNOWN";
   var payload = body.payload || body;
+
+  // 0. Standalone Project Work Records handler (reuses outer lock)
+  if (action === "saveProject") {
+    return handleSaveProject_(body, true);
+  }
 
   // 1. Connection Ping & Health Diagnostics
   if (action === "PING" || action === "TEST_CONNECTION") {
@@ -2972,6 +3002,193 @@ function buildCourseLedgerRow(headerMap, item) {
   setCol(["submissionmode", "mode"], item.submissionMode || "Offline Desk");
 
   return row;
+}
+
+// =========================================================================
+// PROJECT WORK RECORDS MODULE (UNIFIED — Tab: Project_Records)
+// =========================================================================
+var PROJECT_RECORDS_TAB = "Project_Records";
+var PROJECT_RECORDS_HEADERS = [
+  "Sl. No.",
+  "Name",
+  "Enrollment Number",
+  "Title of the Project",
+  "Supervisor Name",
+  "Date of Synopsis Approval Received (DD/MM/YYYY)",
+  "Synopsis Given to Learner",
+  "Final Project Submission",
+  "Result",
+  "Supervisor Remuneration",
+  "Remarks",
+  "Last Updated"
+];
+
+function ensureProjectRecordsSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(PROJECT_RECORDS_TAB);
+  if (!sheet) {
+    sheet = ss.insertSheet(PROJECT_RECORDS_TAB);
+    sheet.appendRow(PROJECT_RECORDS_HEADERS);
+    sheet.setFrozenRows(1);
+    sheet.getRange(1, 1, 1, PROJECT_RECORDS_HEADERS.length)
+      .setFontWeight("bold")
+      .setBackground("#f1f5f9");
+  } else if (sheet.getLastRow() === 0) {
+    sheet.appendRow(PROJECT_RECORDS_HEADERS);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function normProjectEnr_(val) {
+  return String(val || "").trim().toUpperCase().replace(/\\s+/g, "");
+}
+
+function formatIndianTs_() {
+  return Utilities.formatDate(new Date(), "Asia/Kolkata", "dd/MM/yyyy HH:mm:ss");
+}
+
+function formatIndianCellDate_(val) {
+  if (!val) return "";
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, "Asia/Kolkata", "dd/MM/yyyy");
+  }
+  return String(val).trim();
+}
+
+function handleGetProjects_() {
+  var sheet = ensureProjectRecordsSheet_();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    return ContentService
+      .createTextOutput(JSON.stringify({
+        status: "success",
+        sheetTab: PROJECT_RECORDS_TAB,
+        records: []
+      }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  var values = sheet.getRange(2, 1, lastRow - 1, PROJECT_RECORDS_HEADERS.length).getValues();
+  var records = [];
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    if (!row[1] && !row[2]) continue;
+    records.push({
+      slNo: Number(row[0]) || (i + 1),
+      name: String(row[1] || "").trim(),
+      enrollmentNumber: normProjectEnr_(row[2]),
+      projectTitle: String(row[3] || "").trim(),
+      supervisorName: String(row[4] || "").trim(),
+      synopsisApprovalDate: formatIndianCellDate_(row[5]),
+      synopsisGiven: String(row[6] || "Pending").trim() || "Pending",
+      finalProjectSubmission: String(row[7] || "Pending").trim() || "Pending",
+      result: String(row[8] || "Pending").trim() || "Pending",
+      supervisorRemuneration: String(row[9] || "Pending").trim() || "Pending",
+      remarks: String(row[10] || "").trim(),
+      lastUpdated: row[11] instanceof Date
+        ? Utilities.formatDate(row[11], "Asia/Kolkata", "dd/MM/yyyy HH:mm:ss")
+        : String(row[11] || "").trim()
+    });
+  }
+
+  return ContentService
+    .createTextOutput(JSON.stringify({
+      status: "success",
+      sheetTab: PROJECT_RECORDS_TAB,
+      records: records
+    }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function handleSaveProject_(data, skipLock) {
+  var lock = null;
+  if (!skipLock) {
+    lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+  }
+  try {
+    var sheet = ensureProjectRecordsSheet_();
+    var rec = data.record || data;
+    var enr = normProjectEnr_(rec.enrollmentNumber || rec["Enrollment Number"]);
+    var name = String(rec.name || rec["Name"] || "").trim();
+
+    if (!enr || !name) {
+      return ContentService
+        .createTextOutput(JSON.stringify({
+          status: "error",
+          message: "Enrollment Number and Name are required."
+        }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var lastRow = sheet.getLastRow();
+    var existingRowIndex = -1;
+    var existingSlNo = 0;
+
+    if (lastRow > 1) {
+      var colData = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
+      for (var i = 0; i < colData.length; i++) {
+        if (normProjectEnr_(colData[i][2]) === enr) {
+          existingRowIndex = i + 2;
+          existingSlNo = Number(colData[i][0]) || (i + 1);
+          break;
+        }
+      }
+    }
+
+    var nextSlNo = existingRowIndex > 0 ? existingSlNo : Math.max(0, lastRow - 1) + 1;
+    var ts = formatIndianTs_();
+    var rowValues = [
+      nextSlNo,
+      name,
+      enr,
+      String(rec.projectTitle || rec["Title of the Project"] || "").trim(),
+      String(rec.supervisorName || rec["Supervisor Name"] || "").trim(),
+      "'" + formatIndianCellDate_(rec.synopsisApprovalDate || rec["Date of Synopsis Approval Received (DD/MM/YYYY)"]),
+      String(rec.synopsisGiven || "Pending").trim(),
+      String(rec.finalProjectSubmission || "Pending").trim(),
+      String(rec.result || "Pending").trim(),
+      String(rec.supervisorRemuneration || "Pending").trim(),
+      String(rec.remarks || "").trim(),
+      "'" + ts
+    ];
+
+    if (existingRowIndex > 0) {
+      sheet.getRange(existingRowIndex, 1, 1, PROJECT_RECORDS_HEADERS.length).setValues([rowValues]);
+    } else {
+      sheet.appendRow(rowValues);
+    }
+
+    var saved = {
+      slNo: nextSlNo,
+      name: name,
+      enrollmentNumber: enr,
+      projectTitle: rowValues[3],
+      supervisorName: rowValues[4],
+      synopsisApprovalDate: String(rowValues[5]).replace(/^'/, ""),
+      synopsisGiven: rowValues[6],
+      finalProjectSubmission: rowValues[7],
+      result: rowValues[8],
+      supervisorRemuneration: rowValues[9],
+      remarks: rowValues[10],
+      lastUpdated: ts
+    };
+
+    return ContentService
+      .createTextOutput(JSON.stringify({
+        status: "success",
+        action: "saveProject",
+        sheetTab: PROJECT_RECORDS_TAB,
+        operation: existingRowIndex > 0 ? "updated" : "created",
+        record: saved
+      }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lock) {
+      try { lock.releaseLock(); } catch (relErr) {}
+    }
+  }
 }
 `;
 

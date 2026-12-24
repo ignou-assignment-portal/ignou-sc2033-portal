@@ -9,6 +9,50 @@ const DEFAULT_SCRIPT_URL =
   process.env.VITE_GOOGLE_APPS_SCRIPT_URL ||
   "https://script.google.com/macros/s/AKfycbwb-LmuQ2TiUQEGmdWKZAKd9jB9hxeIESL4i-F0h-NwSba8BEbdTaqhato_9aWeXlxy/exec";
 
+function validateAppsScriptUrl(rawUrl) {
+  if (!rawUrl) return DEFAULT_SCRIPT_URL;
+  const trimmed = String(rawUrl).trim();
+  if (!trimmed) return DEFAULT_SCRIPT_URL;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      const allowedHosts = ["script.google.com", "script.googleusercontent.com"];
+      if (parsed.protocol === "https:" && allowedHosts.includes(parsed.hostname.toLowerCase())) {
+        return parsed.toString();
+      }
+      return DEFAULT_SCRIPT_URL;
+    } catch {
+      return DEFAULT_SCRIPT_URL;
+    }
+  }
+  const safeId = trimmed.replace(/[^A-Za-z0-9_-]/g, "");
+  return safeId ? `https://script.google.com/macros/s/${safeId}/exec` : DEFAULT_SCRIPT_URL;
+}
+
+function extractAppsScriptErrorMessage(rawText, httpStatus) {
+  const stripped = String(rawText || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (httpStatus === 404) {
+    return "Apps Script Web App returned 404 (deployment not found). Deploy a New version in Google Apps Script.";
+  }
+
+  const refMatch = stripped.match(/(ReferenceError|TypeError|SyntaxError|Exception|Error)[^.\n]{0,200}/i);
+  if (refMatch && refMatch[0]) {
+    return refMatch[0].trim().slice(0, 260);
+  }
+  return stripped ? stripped.slice(0, 240) : `Google Apps Script returned HTTP ${httpStatus} non-JSON response.`;
+}
+
 export default async function handler(req, res) {
   // Set CORS headers
   res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -31,8 +75,10 @@ export default async function handler(req, res) {
   }
 
   try {
-    const customUrl = req.query.scriptUrl ? String(req.query.scriptUrl) : null;
-    const targetScriptUrl = customUrl || DEFAULT_SCRIPT_URL;
+    const customUrl = req.query.scriptUrl
+      ? String(req.query.scriptUrl)
+      : (req.body && typeof req.body === "object" && req.body.scriptUrl ? String(req.body.scriptUrl) : null);
+    const targetScriptUrl = validateAppsScriptUrl(customUrl);
 
     if (req.method === "GET") {
       // Forward all search query parameters with unique cache buster
@@ -61,9 +107,13 @@ export default async function handler(req, res) {
         const json = JSON.parse(responseText);
         res.setHeader("Content-Type", "application/json");
         return res.status(200).json(json);
-      } catch (parseErr) {
-        // Return raw text if not JSON
-        return res.status(response.status).send(responseText);
+      } catch {
+        return res.status(200).json({
+          status: "error",
+          saved: false,
+          httpStatus: response.status,
+          message: extractAppsScriptErrorMessage(responseText, response.status),
+        });
       }
     }
 
@@ -72,11 +122,16 @@ export default async function handler(req, res) {
       const targetUrl = `${targetScriptUrl}${actionParam}`;
 
       const payload = typeof req.body === "string" ? req.body : JSON.stringify(req.body || {});
+      let actionName = "UNKNOWN";
+      try {
+        const parsedBody = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
+        actionName = parsedBody.action || "UNKNOWN";
+      } catch {}
 
       const response = await fetch(targetUrl, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": "text/plain;charset=utf-8",
           Accept: "application/json",
           "Cache-Control": "no-cache, no-store, must-revalidate",
           Pragma: "no-cache",
@@ -92,8 +147,14 @@ export default async function handler(req, res) {
         const json = JSON.parse(responseText);
         res.setHeader("Content-Type", "application/json");
         return res.status(200).json(json);
-      } catch (parseErr) {
-        return res.status(response.status).send(responseText);
+      } catch {
+        return res.status(200).json({
+          status: "error",
+          action: actionName,
+          saved: false,
+          httpStatus: response.status,
+          message: extractAppsScriptErrorMessage(responseText, response.status),
+        });
       }
     }
 
@@ -101,8 +162,10 @@ export default async function handler(req, res) {
   } catch (error) {
     console.error("Vercel Serverless Sheets Proxy Error:", error);
     return res.status(500).json({
+      status: "error",
+      saved: false,
       error: "Failed to communicate with Google Apps Script backend",
-      details: error.message || String(error),
+      message: error.message || String(error),
     });
   }
 }

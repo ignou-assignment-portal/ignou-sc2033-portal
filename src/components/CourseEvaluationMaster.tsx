@@ -908,15 +908,29 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
       );
     }
     return (
-      <button
-        type="button"
-        onClick={() => flushMarksSave(recordId, latestMarksRef.current[recordId] ?? fallbackValue)}
-        className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 hover:underline cursor-pointer"
-        title={entry.message || 'Failed to sync — click to retry'}
-      >
-        <AlertCircle className="w-2.5 h-2.5 shrink-0" />
-        <span>Failed · Retry</span>
-      </button>
+      <div className="mt-1 flex flex-col items-start gap-0.5">
+        <button
+          type="button"
+          onClick={() => {
+            const retryVal =
+              recordId in latestMarksRef.current ? latestMarksRef.current[recordId] : fallbackValue;
+            flushMarksSave(recordId, retryVal);
+          }}
+          className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 hover:underline cursor-pointer"
+          title={entry.message || 'Failed to sync — click to retry'}
+        >
+          <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+          <span>Failed · Retry</span>
+        </button>
+        {entry.message && (
+          <span
+            className="text-[9px] leading-tight text-rose-600 max-w-[160px] truncate"
+            title={entry.message}
+          >
+            {entry.message}
+          </span>
+        )}
+      </div>
     );
   };
 
