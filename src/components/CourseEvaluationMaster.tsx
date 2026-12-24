@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useApp, norm } from '../context/AppContext';
 import { CourseEvaluationRecord, Evaluator } from '../types';
 import { calculateIGNOUGrade, formatDate, areCourseCodesEqual } from '../utils/helpers';
@@ -91,6 +91,19 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
 
   // Status History Modal State
   const [historyTargetRecord, setHistoryTargetRecord] = useState<CourseEvaluationRecord | null>(null);
+
+  // Per-script Google Sheets marks save confirmation state & debounce timers
+  const [marksSaveState, setMarksSaveState] = useState<
+    Record<string, { status: 'saving' | 'saved' | 'error'; message?: string }>
+  >({});
+  const marksTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const latestMarksRef = useRef<Record<string, number | null>>({});
+
+  useEffect(() => {
+    return () => {
+      Object.values(marksTimersRef.current).forEach((t) => clearTimeout(t));
+    };
+  }, []);
 
   // Re-allot / Transfer Academic Counsellor Modal State
   const [reallotModal, setReallotModal] = useState<{
@@ -812,20 +825,98 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
     );
   };
 
-  // Helper for marks inputs protected by operational PIN
+  // Flush a debounced marks edit to Google Sheets immediately (called on pause, blur, Enter, or Retry)
+  const flushMarksSave = useCallback(
+    async (recordId: string, explicitValue?: number | null) => {
+      if (marksTimersRef.current[recordId]) {
+        clearTimeout(marksTimersRef.current[recordId]);
+        delete marksTimersRef.current[recordId];
+      }
+      const valueToSave =
+        explicitValue !== undefined ? explicitValue : latestMarksRef.current[recordId];
+      if (valueToSave === undefined) return;
+
+      setMarksSaveState((prev) => ({
+        ...prev,
+        [recordId]: { status: 'saving' },
+      }));
+
+      const res = await updateEvaluationMarks(recordId, valueToSave, { syncToSheets: true });
+      setMarksSaveState((prev) => ({
+        ...prev,
+        [recordId]: res.ok
+          ? { status: 'saved', message: res.message }
+          : { status: 'error', message: res.message || 'Sync failed' },
+      }));
+    },
+    [updateEvaluationMarks]
+  );
+
+  // Helper for marks inputs protected by operational PIN with instant local update + debounced Sheet save
   const onMarksInputChange = (recordId: string, valStr: string) => {
     requireEditingAuth(
       'Update Assignment Marks',
       () => {
-        if (valStr === '') {
-          updateEvaluationMarks(recordId, null);
-          return;
+        let parsedVal: number | null = null;
+        if (valStr !== '') {
+          const n = parseInt(valStr, 10);
+          if (isNaN(n) || n < 0 || n > 100) return;
+          parsedVal = n;
         }
-        const n = parseInt(valStr, 10);
-        if (isNaN(n) || n < 0 || n > 100) return;
-        updateEvaluationMarks(recordId, n);
+
+        // Immediate optimistic local update so score, grade badge, and lifecycle status refresh instantly
+        latestMarksRef.current[recordId] = parsedVal;
+        updateEvaluationMarks(recordId, parsedVal, { syncToSheets: false });
+
+        // Debounce Google Sheets write so typing "78" sends one clean write instead of "7" + "78"
+        if (marksTimersRef.current[recordId]) {
+          clearTimeout(marksTimersRef.current[recordId]);
+        }
+        setMarksSaveState((prev) => ({
+          ...prev,
+          [recordId]: { status: 'saving' },
+        }));
+        marksTimersRef.current[recordId] = setTimeout(() => {
+          flushMarksSave(recordId, parsedVal);
+        }, 700);
       },
       'Entering or modifying marks requires operational PIN verification.'
+    );
+  };
+
+  // Inline per-script save status micro-copy (unboxed, clean, accessible)
+  const renderMarksSaveIndicator = (recordId: string, fallbackValue: number | null) => {
+    const entry = marksSaveState[recordId];
+    if (!entry) return null;
+    if (entry.status === 'saving') {
+      return (
+        <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
+          <RefreshCw className="w-2.5 h-2.5 animate-spin shrink-0" />
+          <span>Saving…</span>
+        </span>
+      );
+    }
+    if (entry.status === 'saved') {
+      return (
+        <span
+          className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700"
+          title={entry.message || 'Recorded in Google Sheets'}
+        >
+          <Check className="w-2.5 h-2.5 shrink-0" />
+          <span>Saved</span>
+        </span>
+      );
+    }
+    return (
+      <button
+        type="button"
+        onClick={() => flushMarksSave(recordId, latestMarksRef.current[recordId] ?? fallbackValue)}
+        className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 hover:underline cursor-pointer"
+        title={entry.message || 'Failed to sync — click to retry'}
+      >
+        <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+        <span>Failed · Retry</span>
+      </button>
     );
   };
 
@@ -1748,17 +1839,33 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
                         {numericMarks !== null ? `${numericMarks} / 100` : '—'}
                       </span>
                     ) : (
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          value={numericMarks !== null ? numericMarks : ''}
-                          placeholder="0-100"
-                          onChange={(e) => onMarksInputChange(recordId, e.target.value)}
-                          className="w-20 px-2.5 py-1 text-xs font-mono font-bold border border-zinc-300 rounded-lg text-zinc-900 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                        />
-                        <span className="text-xs text-zinc-400 font-mono">/100</span>
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            value={numericMarks !== null ? numericMarks : ''}
+                            placeholder="0-100"
+                            onChange={(e) => onMarksInputChange(recordId, e.target.value)}
+                            onBlur={() => {
+                              if (marksTimersRef.current[recordId]) {
+                                flushMarksSave(recordId);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.currentTarget.blur();
+                                if (marksTimersRef.current[recordId] || latestMarksRef.current[recordId] !== undefined) {
+                                  flushMarksSave(recordId);
+                                }
+                              }
+                            }}
+                            className="w-20 px-2.5 py-1 text-xs font-mono font-bold border border-zinc-300 rounded-lg text-zinc-900 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                          <span className="text-xs text-zinc-400 font-mono">/100</span>
+                        </div>
+                        {renderMarksSaveIndicator(recordId, numericMarks)}
                       </div>
                     )}
                   </div>
@@ -2090,17 +2197,33 @@ export const CourseEvaluationMaster: React.FC<CourseEvaluationMasterProps> = ({
                             {numericMarks !== null ? `${numericMarks} / 100` : '—'}
                           </span>
                         ) : (
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              min="0"
-                              max="100"
-                              value={numericMarks !== null ? numericMarks : ''}
-                              placeholder="0-100"
-                              onChange={(e) => onMarksInputChange(recordId, e.target.value)}
-                              className="w-20 px-2.5 py-1 text-xs font-mono font-bold border border-zinc-300 rounded-lg text-zinc-900 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                            />
-                            <span className="text-[11px] text-zinc-400 font-mono">/100</span>
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                value={numericMarks !== null ? numericMarks : ''}
+                                placeholder="0-100"
+                                onChange={(e) => onMarksInputChange(recordId, e.target.value)}
+                                onBlur={() => {
+                                  if (marksTimersRef.current[recordId]) {
+                                    flushMarksSave(recordId);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.currentTarget.blur();
+                                    if (marksTimersRef.current[recordId] || latestMarksRef.current[recordId] !== undefined) {
+                                      flushMarksSave(recordId);
+                                    }
+                                  }
+                                }}
+                                className="w-20 px-2.5 py-1 text-xs font-mono font-bold border border-zinc-300 rounded-lg text-zinc-900 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                              />
+                              <span className="text-[11px] text-zinc-400 font-mono">/100</span>
+                            </div>
+                            {renderMarksSaveIndicator(recordId, numericMarks)}
                           </div>
                         )}
                       </td>

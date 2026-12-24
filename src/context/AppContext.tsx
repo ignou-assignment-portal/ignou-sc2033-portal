@@ -243,7 +243,11 @@ interface AppContextType {
     evaluatorId: string | null,
     options?: ReallotmentOptions
   ) => { updatedCount: number; skippedLockedCount: number; lockedOverrideCount: number };
-  updateEvaluationMarks: (evaluationId: string, marks: number | null) => void;
+  updateEvaluationMarks: (
+    evaluationId: string,
+    marks: number | null,
+    options?: { syncToSheets?: boolean }
+  ) => Promise<{ ok: boolean; message: string }>;
   toggleLockMarks: (evaluationId: string, shouldLock: boolean) => void;
   batchLockMarks: (evaluationIds: string[], shouldLock: boolean) => void;
   getStatusHistoryForEvaluation: (evaluationId: string) => StatusTransitionEntry[];
@@ -5687,23 +5691,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return next;
       });
 
-      // 2. Dispatch POST to SCRIPT_URL:
-      try {
-        await fetch(SCRIPT_URL, {
-          method: "POST",
-          mode: "no-cors",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            action: isPrac ? "UPDATE_PRACTICAL_MARKS" : "UPDATE_MARKS",
-            payload: payload,
-          }),
-        });
-      } catch (err) {
+      // 2. Single verified POST via postUpdateMarks (avoids duplicate no-cors race against Apps Script lock)
+      await postUpdateMarks(payload).catch((err) => {
         console.warn('Google Sheets UPDATE_MARKS fetch error:', err);
-      }
-
-      // Also call postUpdateMarks for server proxy fallback
-      postUpdateMarks(payload).catch(() => {});
+      });
 
       logAuditEvent({
         action: isLockAction ? (isPrac ? 'PRACTICAL_MARKS_LOCKED' : 'MARKS_LOCKED') : (isPrac ? 'PRACTICAL_MARKS_UPDATED' : 'MARKS_UPDATED'),
@@ -6309,109 +6300,200 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateEvaluationMarks = useCallback(
-    (evaluationId: string, marksValue: number | null) => {
-      let updatedCourse = '';
-      let updatedEnr = '';
-      let targetSession = '';
-      let targetIntakeId = '';
-      let subKey = '';
-      let isRecLocked = false;
+    async (
+      evaluationId: string,
+      marksValue: number | null,
+      options?: { syncToSheets?: boolean }
+    ): Promise<{ ok: boolean; message: string }> => {
+      const shouldSyncToSheets = options?.syncToSheets !== false;
 
-      const gradeInfo = calculateIGNOUGrade(marksValue);
+      // Synchronous lookup so React 18/19 batched state updates NEVER skip Google Sheets writeback
+      const targetRec = courseEvaluations.find(
+        (rec) =>
+          rec.id === evaluationId ||
+          rec.submissionKey === evaluationId ||
+          (rec as any).Sub_ID === evaluationId ||
+          (rec as any).subId === evaluationId
+      );
+
+      if (!targetRec) {
+        return { ok: false, message: 'Evaluation record not found.' };
+      }
+
+      if (targetRec.isLocked) {
+        showToast(
+          'This assignment script is locked. Unlock it in Coordinator mode before editing marks.',
+          'warning'
+        );
+        return { ok: false, message: 'Script is locked.' };
+      }
+
+      const isBlank =
+        marksValue === null || marksValue === undefined || Number.isNaN(Number(marksValue));
+      const cleanMarks: number | null = isBlank ? null : Number(marksValue);
+      const gradeInfo = calculateIGNOUGrade(cleanMarks);
       const now = new Date().toISOString();
-      let updatedHistoryForPost: StatusTransitionEntry[] | undefined;
 
-      setCourseEvaluations((prev) =>
-        prev.map((rec) => {
-          if (rec.id !== evaluationId && rec.submissionKey !== evaluationId && (rec as any).Sub_ID !== evaluationId) return rec;
-          if (rec.isLocked) {
-            alert('Security Notice: This assignment script is locked. Marks cannot be edited unless unlocked by an Administrator.');
+      const updatedCourse = targetRec.courseCode || (targetRec as any).Course_Code || '';
+      const updatedEnr = targetRec.enrollmentNo || (targetRec as any).Enrollment_No || '';
+      const targetSession = targetRec.session || (targetRec as any).Session || currentSession;
+      const targetIntakeId = targetRec.intakeId || '';
+      const subKey = targetRec.submissionKey || (targetRec as any).Sub_ID || targetRec.id;
+      const targetComponent =
+        targetRec.componentType || (targetRec.isPractical ? 'Practical' : 'Assignment');
+
+      const prevStatus = targetRec.status;
+      const newStatus: EvaluationStatus =
+        cleanMarks !== null
+          ? 'Evaluated'
+          : targetRec.evaluatorId ||
+            (targetRec.Allotted_Evaluator &&
+              String(targetRec.Allotted_Evaluator).trim().toLowerCase() !== 'unallotted')
+          ? 'Allotted'
+          : 'Pending Allotment';
+      const actionType: StatusTransitionAction =
+        targetRec.marks !== null && targetRec.marks !== undefined
+          ? 'MARKS_UPDATED'
+          : 'MARKS_ENTERED';
+
+      const trans = createTransitionEntry({
+        action: actionType,
+        previousStatus: prevStatus,
+        newStatus,
+        details:
+          cleanMarks !== null
+            ? `Marks entered: ${cleanMarks}/100 (Grade ${gradeInfo.grade} - ${gradeInfo.label})${
+                targetRec.marks !== null && targetRec.marks !== undefined
+                  ? ` (previously: ${targetRec.marks})`
+                  : ''
+              }`
+            : 'Marks cleared / unassigned',
+        marks: cleanMarks,
+        grade: cleanMarks === null ? '—' : gradeInfo.grade,
+        evaluatorName: targetRec.evaluatorName || targetRec.Allotted_Evaluator,
+        evaluatorCode: targetRec.evaluatorCode,
+      });
+
+      const nextHistory = [...(targetRec.statusHistory || []), trans];
+
+      setCourseEvaluations((prev) => {
+        const next = prev.map((rec) => {
+          if (
+            rec.id !== evaluationId &&
+            rec.submissionKey !== evaluationId &&
+            (rec as any).Sub_ID !== evaluationId &&
+            (rec as any).subId !== evaluationId
+          ) {
             return rec;
           }
-
-          updatedCourse = rec.courseCode;
-          updatedEnr = rec.enrollmentNo;
-          targetSession = rec.session;
-          targetIntakeId = rec.intakeId || '';
-          subKey = rec.submissionKey || rec.id;
-          isRecLocked = rec.isLocked;
-
-          const prevStatus = rec.status;
-          const newStatus: EvaluationStatus = marksValue !== null ? 'Evaluated' : rec.evaluatorId ? 'Allotted' : 'Pending Allotment';
-          const actionType: StatusTransitionAction = rec.marks !== null ? 'MARKS_UPDATED' : 'MARKS_ENTERED';
-          const trans = createTransitionEntry({
-            action: actionType,
-            previousStatus: prevStatus,
-            newStatus,
-            details: marksValue !== null
-              ? `Marks entered: ${marksValue}/100 (Grade ${gradeInfo.grade} - ${gradeInfo.label})${rec.marks !== null ? ` (previously: ${rec.marks})` : ''}`
-              : 'Marks cleared / unassigned',
-            marks: marksValue,
-            grade: gradeInfo.grade,
-            evaluatorName: rec.evaluatorName || rec.Allotted_Evaluator,
-            evaluatorCode: rec.evaluatorCode,
-          });
-
-          const nextHistory = [...(rec.statusHistory || []), trans];
-          updatedHistoryForPost = nextHistory;
-
+          if (rec.isLocked) return rec;
           return {
             ...rec,
-            marks: marksValue,
-            grade: gradeInfo.grade,
-            gradeLabel: gradeInfo.label,
+            marks: cleanMarks,
+            Marks: cleanMarks,
+            assignmentMarks: targetRec.isPractical ? rec.assignmentMarks : cleanMarks,
+            grade: cleanMarks === null ? '—' : gradeInfo.grade,
+            Grade: cleanMarks === null ? '—' : gradeInfo.grade,
+            gradeLabel: cleanMarks === null ? 'Pending' : gradeInfo.label,
             status: newStatus,
+            Status: newStatus,
             statusHistory: nextHistory,
             updatedAt: now,
           };
-        })
-      );
+        });
+        try {
+          localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
 
-      // Keep intakes table in sync and dispatch fail-safe UPDATE_MARKS writeback
+      // Keep intakes table in sync synchronously (outside updater callback)
       if (updatedCourse) {
-        setIntakes((prev) =>
-          prev.map((item) => {
+        setIntakes((prev) => {
+          const next = prev.map((item) => {
             const matches = targetIntakeId
               ? item.id === targetIntakeId
               : item.enrollmentNo === updatedEnr && item.session === targetSession;
             if (!matches) return item;
-            const nextMarks = { ...item.marks, [updatedCourse]: marksValue };
-            const allEntered = item.courseCodes.every((c) => nextMarks[c] !== null && nextMarks[c] !== undefined);
+            const nextMarks = { ...item.marks, [updatedCourse]: cleanMarks };
+            const allEntered = item.courseCodes.every(
+              (c) => nextMarks[c] !== null && nextMarks[c] !== undefined
+            );
             return {
               ...item,
               marks: nextMarks,
-              status: allEntered ? 'Evaluated' : item.status === 'Received' ? 'Under Evaluation' : item.status,
+              status: allEntered
+                ? 'Evaluated'
+                : item.status === 'Received'
+                ? 'Under Evaluation'
+                : item.status,
             };
-          })
-        );
+          });
+          try {
+            localStorage.setItem(STORAGE_KEYS.INTAKES, JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+      }
 
-        // Fail-safe Google Sheets writeback with subId + composite keys (enrollmentNo + courseCode) via mode: 'no-cors'
-        postUpdateMarks({
+      if (!shouldSyncToSheets) {
+        return { ok: true, message: 'Updated locally.' };
+      }
+
+      logAuditEvent({
+        action: 'MARKS_UPDATED',
+        category: 'MARKS_EVALUATION',
+        actor:
+          currentRole === 'ADMIN'
+            ? `${settings.coordinatorName || 'Coordinator'} (Admin)`
+            : 'Desk Official',
+        role: currentRole,
+        session: targetSession,
+        targetIdentifier: `${updatedEnr} (${updatedCourse})`,
+        summary: `Updated marks to ${
+          cleanMarks !== null ? `${cleanMarks}/100 (Grade ${gradeInfo.grade})` : 'blank (cleared)'
+        } for candidate ${updatedEnr} in course ${updatedCourse}`,
+        status: 'SUCCESS',
+        details: {
+          enrollmentNo: updatedEnr,
+          courseCode: updatedCourse,
+          session: targetSession,
+          componentType: targetComponent,
+          marks: cleanMarks,
+          grade: cleanMarks === null ? '—' : gradeInfo.grade,
+        },
+      });
+
+      try {
+        const res = await postUpdateMarks({
           subId: subKey || evaluationId,
           enrollmentNo: updatedEnr,
           courseCode: updatedCourse,
-          marks: marksValue,
-          grade: gradeInfo.grade,
-          isLocked: isRecLocked,
-          statusHistory: updatedHistoryForPost,
-        }).catch((err) => {
-          console.warn('Google Sheets UPDATE_MARKS writeback warning:', err);
+          session: targetSession,
+          componentType: targetComponent,
+          candidateName: targetRec.studentName || (targetRec as any).Candidate_Name || '',
+          programmeCode: targetRec.programmeCode || (targetRec as any).Programme_Code || '',
+          marks: cleanMarks === null ? '' : cleanMarks,
+          grade: cleanMarks === null ? '—' : gradeInfo.grade,
+          isLocked: Boolean(targetRec.isLocked),
+          statusHistory: nextHistory,
         });
-
-        logAuditEvent({
-          action: 'MARKS_UPDATED',
-          category: 'MARKS_EVALUATION',
-          actor: currentRole === 'ADMIN' ? `${settings.coordinatorName || 'Coordinator'} (Admin)` : 'Desk Official',
-          role: currentRole,
-          session: targetSession || currentSession,
-          targetIdentifier: `${updatedEnr} (${updatedCourse})`,
-          summary: `Updated marks to ${marksValue !== null ? `${marksValue}/100 (Grade ${gradeInfo.grade})` : 'unassigned'} for candidate ${updatedEnr} in course ${updatedCourse}`,
-          status: 'SUCCESS',
-          details: { enrollmentNo: updatedEnr, courseCode: updatedCourse, marks: marksValue, grade: gradeInfo.grade },
-        });
+        const ok = res.status === 'success';
+        return {
+          ok,
+          message:
+            res.message ||
+            (ok ? 'Saved to Google Sheets.' : 'Sync failed — queued for retry.'),
+        };
+      } catch (err: any) {
+        console.warn('Google Sheets UPDATE_MARKS writeback warning:', err);
+        return {
+          ok: false,
+          message: err?.message || 'Sync failed — queued for retry.',
+        };
       }
     },
-    [currentRole, settings.coordinatorName, currentSession, logAuditEvent]
+    [courseEvaluations, currentRole, settings.coordinatorName, currentSession, logAuditEvent, showToast]
   );
 
   const toggleLockMarks = useCallback(
@@ -6442,91 +6524,118 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const now = new Date().toISOString();
       const lockedBy = currentRole === 'ADMIN' ? `${settings.coordinatorName || 'Dr. Sant K. Gupta'} (Coordinator)` : 'Desk Official';
+      const idSet = new Set(evaluationIds);
+      const pendingPosts: any[] = [];
+      const updatedRecordsMap = new Map<string, CourseEvaluationRecord>();
 
-      setCourseEvaluations((prev) => {
-        const next = prev.map((rec) => {
-          if (!evaluationIds.includes(rec.id)) return rec;
+      // Compute transitions synchronously outside the React state updater callback
+      for (const rec of courseEvaluations) {
+        const recKey = rec.id || rec.submissionKey || (rec as any).Sub_ID || '';
+        const matches =
+          idSet.has(rec.id) ||
+          (rec.submissionKey ? idSet.has(rec.submissionKey) : false) ||
+          ((rec as any).Sub_ID ? idSet.has((rec as any).Sub_ID) : false);
+        if (!matches) continue;
 
-          if (shouldLock) {
-            if (rec.marks === null || rec.marks === undefined) return rec;
-            const gradeInfo = calculateIGNOUGrade(rec.marks);
-            const trans = createTransitionEntry({
-              action: 'MARKS_LOCKED',
-              previousStatus: rec.status,
-              newStatus: 'Marks Locked',
-              details: `Official verification seal applied in batch locking (${rec.marks}/100, Grade ${gradeInfo.grade})`,
-              marks: rec.marks,
-              grade: gradeInfo.grade,
-              evaluatorName: rec.evaluatorName || rec.Allotted_Evaluator,
-              evaluatorCode: rec.evaluatorCode,
-            });
-            const updatedHistory = [...(rec.statusHistory || []), trans];
+        const targetSess = rec.session || (rec as any).Session || currentSession;
+        const targetComp = rec.componentType || (rec.isPractical ? 'Practical' : 'Assignment');
 
-            // 3. On Marks Locking: Send POST with action "UPDATE_MARKS" containing subId, enrollmentNo, courseCode, marks, calculated grade, and isLocked: true
-            postUpdateMarks({
-              subId: rec.submissionKey || rec.id,
-              enrollmentNo: rec.enrollmentNo,
-              courseCode: rec.courseCode,
-              marks: rec.marks,
-              grade: gradeInfo.grade,
-              isLocked: true,
-              statusHistory: updatedHistory,
-            }).catch((err) => {
-              console.warn('Google Sheets UPDATE_MARKS notification:', err);
-            });
-            return {
-              ...rec,
-              isLocked: true,
-              lockedAt: now,
-              lockedBy,
-              status: 'Marks Locked' as EvaluationStatus,
-              statusHistory: updatedHistory,
-              updatedAt: now,
-            };
-          } else {
-            const gradeInfo = calculateIGNOUGrade(rec.marks);
-            const newStatus = (rec.marks !== null ? 'Evaluated' : rec.evaluatorId ? 'Allotted' : 'Pending Allotment') as EvaluationStatus;
-            const trans = createTransitionEntry({
-              action: 'MARKS_UNLOCKED',
-              previousStatus: rec.status,
-              newStatus,
-              details: `Batch lock removed by Coordinator for marks revision`,
-              marks: rec.marks,
-              grade: gradeInfo.grade,
-              evaluatorName: rec.evaluatorName || rec.Allotted_Evaluator,
-              evaluatorCode: rec.evaluatorCode,
-            });
-            const updatedHistory = [...(rec.statusHistory || []), trans];
+        if (shouldLock) {
+          if (rec.marks === null || rec.marks === undefined) continue;
+          const gradeInfo = calculateIGNOUGrade(rec.marks);
+          const trans = createTransitionEntry({
+            action: 'MARKS_LOCKED',
+            previousStatus: rec.status,
+            newStatus: 'Marks Locked',
+            details: `Official verification seal applied in batch locking (${rec.marks}/100, Grade ${gradeInfo.grade})`,
+            marks: rec.marks,
+            grade: gradeInfo.grade,
+            evaluatorName: rec.evaluatorName || rec.Allotted_Evaluator,
+            evaluatorCode: rec.evaluatorCode,
+          });
+          const updatedHistory = [...(rec.statusHistory || []), trans];
 
-            postUpdateMarks({
-              subId: rec.submissionKey || rec.id,
-              enrollmentNo: rec.enrollmentNo,
-              courseCode: rec.courseCode,
-              marks: rec.marks,
-              grade: gradeInfo.grade,
-              isLocked: false,
-              statusHistory: updatedHistory,
-            }).catch((err) => {
-              console.warn('Google Sheets UPDATE_MARKS notification:', err);
-            });
-            return {
-              ...rec,
-              isLocked: false,
-              lockedAt: null,
-              lockedBy,
-              status: newStatus,
-              statusHistory: updatedHistory,
-              updatedAt: now,
-            };
-          }
+          pendingPosts.push({
+            subId: rec.submissionKey || (rec as any).Sub_ID || rec.id,
+            enrollmentNo: rec.enrollmentNo,
+            courseCode: rec.courseCode,
+            session: targetSess,
+            componentType: targetComp,
+            marks: rec.marks,
+            grade: gradeInfo.grade,
+            isLocked: true,
+            statusHistory: updatedHistory,
+          });
+
+          updatedRecordsMap.set(recKey, {
+            ...rec,
+            isLocked: true,
+            lockedAt: now,
+            lockedBy,
+            status: 'Marks Locked' as EvaluationStatus,
+            statusHistory: updatedHistory,
+            updatedAt: now,
+          });
+        } else {
+          const isBlank = rec.marks === null || rec.marks === undefined;
+          const gradeInfo = calculateIGNOUGrade(rec.marks);
+          const newStatus = (
+            !isBlank ? 'Evaluated' : rec.evaluatorId ? 'Allotted' : 'Pending Allotment'
+          ) as EvaluationStatus;
+          const trans = createTransitionEntry({
+            action: 'MARKS_UNLOCKED',
+            previousStatus: rec.status,
+            newStatus,
+            details: `Batch lock removed by Coordinator for marks revision`,
+            marks: rec.marks,
+            grade: isBlank ? '—' : gradeInfo.grade,
+            evaluatorName: rec.evaluatorName || rec.Allotted_Evaluator,
+            evaluatorCode: rec.evaluatorCode,
+          });
+          const updatedHistory = [...(rec.statusHistory || []), trans];
+
+          pendingPosts.push({
+            subId: rec.submissionKey || (rec as any).Sub_ID || rec.id,
+            enrollmentNo: rec.enrollmentNo,
+            courseCode: rec.courseCode,
+            session: targetSess,
+            componentType: targetComp,
+            marks: isBlank ? '' : rec.marks,
+            grade: isBlank ? '—' : gradeInfo.grade,
+            isLocked: false,
+            statusHistory: updatedHistory,
+          });
+
+          updatedRecordsMap.set(recKey, {
+            ...rec,
+            isLocked: false,
+            lockedAt: null,
+            lockedBy,
+            status: newStatus,
+            statusHistory: updatedHistory,
+            updatedAt: now,
+          });
+        }
+      }
+
+      if (updatedRecordsMap.size > 0) {
+        setCourseEvaluations((prev) => {
+          const next = prev.map((rec) => {
+            const key = rec.id || rec.submissionKey || (rec as any).Sub_ID || '';
+            return updatedRecordsMap.get(key) || rec;
+          });
+          try {
+            localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(next));
+          } catch {}
+          return next;
         });
 
-        try {
-          localStorage.setItem(STORAGE_KEYS.COURSE_EVALUATIONS, JSON.stringify(next));
-        } catch {}
-
-        return next;
-      });
+        pendingPosts.forEach((postPayload) => {
+          postUpdateMarks(postPayload).catch((err) => {
+            console.warn('Google Sheets UPDATE_MARKS notification:', err);
+          });
+        });
+      }
 
       logAuditEvent({
         action: shouldLock ? 'MARKS_LOCKED' : 'MARKS_UNLOCKED',
@@ -8559,24 +8668,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setIsPushingSheets(true);
     setPushStatus('Pushing records to Google Sheets...');
     try {
-      // Gather all local records to write through
+      // Gather all local records (allotments, marks, grades, lock status, componentType, & blank clears) to write through
       const recordsToPush = courseEvaluations.map((rec) => {
         const cleanEnr = normalizeDiagnosticEnrollment(rec.enrollmentNo || (rec as any).Enrollment_No);
         const cleanCourse = (rec.courseCode || (rec as any).Course_Code || '').trim().toUpperCase();
         const recSess = rec.session || (rec as any).Session || currentSession;
         const evalName = rec.Allotted_Evaluator || rec.allottedEvaluator || rec.evaluatorName || ((rec.evaluatorCode || (rec as any).Evaluator_Code) ? `Evaluator (${rec.evaluatorCode || (rec as any).Evaluator_Code})` : 'Unallotted');
         const evalCode = (rec as any).Evaluator_Code || rec.evaluatorCode || '';
+        const rawMark =
+          (rec as any).Marks !== undefined && (rec as any).Marks !== null && String((rec as any).Marks).trim() !== ''
+            ? (rec as any).Marks
+            : rec.marks !== undefined && rec.marks !== null
+            ? rec.marks
+            : '';
+        const hasMark = rawMark !== '' && !Number.isNaN(Number(rawMark));
+        const markVal: number | string = hasMark ? Number(rawMark) : '';
+        const gradeVal = hasMark ? calculateIGNOUGrade(Number(rawMark)).grade : '—';
+        const lockedVal = Boolean(
+          rec.isLocked ||
+            (rec as any).Is_Locked === 'YES' ||
+            rec.status === 'Marks Locked'
+        );
+        const isUnallotted = !evalName || evalName.trim().toLowerCase() === 'unallotted';
+        const resolvedStatus = lockedVal
+          ? 'Marks Locked'
+          : hasMark
+          ? 'Evaluated'
+          : isUnallotted
+          ? 'Pending Allotment'
+          : 'Allotted';
 
         return {
           subId: rec.id || rec.subId || (rec as any).Sub_ID,
           enrollmentNo: cleanEnr,
+          candidateName: rec.studentName || (rec as any).Candidate_Name || '',
+          programmeCode: rec.programmeCode || (rec as any).Programme_Code || '',
           courseCode: cleanCourse,
+          componentType: rec.componentType || (rec.isPractical ? 'Practical' : 'Assignment'),
           session: recSess,
           evaluator: evalName,
           evaluatorId: rec.evaluatorId || '',
           evaluatorName: rec.evaluatorName || evalName,
           evaluatorCode: evalCode,
           Allotted_Evaluator: evalName,
+          marks: markVal,
+          grade: gradeVal,
+          status: resolvedStatus,
+          isLocked: lockedVal,
+          includeMarks: true,
         };
       });
 

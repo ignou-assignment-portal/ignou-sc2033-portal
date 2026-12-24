@@ -1031,22 +1031,30 @@ export interface UpdateMarksPayload {
  */
 export async function postUpdateMarks(
   rowOrParams: any,
-  marksParam?: number | null,
+  marksParam?: number | string | null,
   gradeParam?: string,
   isLockedParam?: boolean,
-  compositeParams?: { enrollmentNo?: string; courseCode?: string }
+  compositeParams?: { enrollmentNo?: string; courseCode?: string; session?: string; componentType?: string }
 ): Promise<ApiResponse> {
   let subId = '';
   let enrollmentNo = '';
   let courseCode = '';
+  let session = '';
+  let componentType = '';
+  let candidateName = '';
+  let programmeCode = '';
   let marksValue: any = null;
-  let isLockAction = isLockedParam !== undefined ? Boolean(isLockedParam) : true;
+  let isLockAction = isLockedParam !== undefined ? Boolean(isLockedParam) : false;
 
   if (typeof rowOrParams === 'object' && rowOrParams !== null) {
     const row = rowOrParams;
     subId = (row.Sub_ID || row.subId || row.submissionKey || row.id || '').toString().trim();
     enrollmentNo = (row.Enrollment_No || row.enrollmentNo || '').toString().replace(/^'/, '').trim();
     courseCode = (row.Course_Code || row.courseCode || '').toString().trim().toUpperCase();
+    session = (row.Session || row.session || compositeParams?.session || '').toString().trim();
+    componentType = (row.Component_Type || row.componentType || compositeParams?.componentType || '').toString().trim();
+    candidateName = (row.Candidate_Name || row.candidateName || row.studentName || '').toString().trim();
+    programmeCode = (row.Programme_Code || row.programmeCode || row.programme || '').toString().trim();
     marksValue = marksParam !== undefined
       ? marksParam
       : (row.marks !== undefined ? row.marks : (row.Marks !== undefined ? row.Marks : null));
@@ -1056,9 +1064,11 @@ export async function postUpdateMarks(
   } else {
     subId = String(rowOrParams || '');
     marksValue = marksParam !== undefined ? marksParam : null;
-    isLockAction = isLockedParam !== undefined ? Boolean(isLockedParam) : true;
+    isLockAction = isLockedParam !== undefined ? Boolean(isLockedParam) : false;
     enrollmentNo = (compositeParams?.enrollmentNo || '').toString().replace(/^'/, '').trim();
     courseCode = (compositeParams?.courseCode || '').toString().trim().toUpperCase();
+    session = (compositeParams?.session || '').toString().trim();
+    componentType = (compositeParams?.componentType || '').toString().trim();
   }
 
   // Fallback composite key parsing from subId if missing
@@ -1074,11 +1084,16 @@ export async function postUpdateMarks(
     subId = `SUB_${enrollmentNo}_${courseCode}_JUL2026`;
   }
 
-  const numericMarks = marksValue !== null && marksValue !== undefined && marksValue !== ''
-    ? Number(marksValue)
-    : 0;
+  const isBlankMarks =
+    marksValue === null ||
+    marksValue === undefined ||
+    String(marksValue).trim() === '' ||
+    Number.isNaN(Number(marksValue));
 
-  const calculatedGrade = gradeParam || getIgnouGrade(numericMarks).grade;
+  const serializedMarks: number | string = isBlankMarks ? '' : Number(marksValue);
+  const calculatedGrade = isBlankMarks
+    ? '—'
+    : (gradeParam && gradeParam !== '—' ? gradeParam : getIgnouGrade(Number(marksValue)).grade);
 
   const statusHistory =
     typeof rowOrParams === 'object' && rowOrParams !== null && rowOrParams.statusHistory
@@ -1087,53 +1102,77 @@ export async function postUpdateMarks(
 
   const payload: any = {
     subId,
+    assignmentId: subId,
     enrollmentNo,
     courseCode,
-    marks: Number(numericMarks),
+    session,
+    componentType: componentType || 'Assignment',
+    candidateName,
+    programmeCode,
+    marks: serializedMarks,
     grade: calculatedGrade,
     isLocked: isLockAction,
+    clearMarks: isBlankMarks,
   };
 
   if (statusHistory) {
     payload.statusHistory = typeof statusHistory === 'string' ? statusHistory : JSON.stringify(statusHistory);
   }
 
-  // Direct fetch to Apps Script Web App URL with mode: "no-cors"
-  try {
-    await fetch(SCRIPT_URL, {
-      method: "POST",
-      mode: "no-cors",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        action: "UPDATE_MARKS",
-        payload: payload,
-      }),
-    });
-  } catch (err) {
-    console.warn('[UPDATE_MARKS fetch error]:', err);
+  // Single verified POST via server proxy (avoids duplicate no-cors lock contention & returns real response)
+  const summaryLabel = isBlankMarks
+    ? `Clear Marks: ${enrollmentNo} - ${courseCode}`
+    : `Update Marks: ${enrollmentNo} - ${courseCode} (${serializedMarks}/100 Grade ${calculatedGrade})`;
+
+  const result = await sendScriptPostWithResponse(
+    {
+      action: 'UPDATE_MARKS',
+      payload,
+      // Top-level aliases for older Apps Script versions
+      subId,
+      enrollmentNo,
+      courseCode,
+      session,
+      componentType: payload.componentType,
+      marks: serializedMarks,
+      grade: calculatedGrade,
+      isLocked: isLockAction,
+      clearMarks: isBlankMarks,
+    },
+    {
+      queueOnFailure: true,
+      type: 'UPDATE_MARKS',
+      summary: summaryLabel,
+    }
+  );
+
+  if (result.ok) {
+    const updatedCount = Number(result.data?.updatedCount ?? 1);
+    if (result.data && result.data.status === 'error') {
+      return {
+        status: 'error',
+        action: 'UPDATE_MARKS',
+        data: result.data,
+        message: result.data.message || 'Google Sheets rejected the marks update.',
+      };
+    }
+    return {
+      status: 'success',
+      action: 'UPDATE_MARKS',
+      data: result.data,
+      message: isBlankMarks
+        ? `Cleared marks for ${courseCode} in Google Sheets`
+        : updatedCount > 0
+        ? `Marks for ${courseCode} (${serializedMarks}/100 - Grade ${calculatedGrade}) recorded in Google Sheets`
+        : `Request sent for ${courseCode} (row already matches or not found in Course_Ledger)`,
+    };
   }
 
-  // Also dispatch to local server proxy in parallel with offline queuing support
-  sendScriptPost({
-    action: "UPDATE_MARKS",
-    payload,
-    // Top-level aliases
-    subId,
-    enrollmentNo,
-    courseCode,
-    marks: Number(numericMarks),
-    grade: calculatedGrade,
-    isLocked: isLockAction,
-  }, {
-    queueOnFailure: true,
-    type: 'UPDATE_MARKS',
-    summary: `Update Marks: ${enrollmentNo} - ${courseCode} (${numericMarks}/100 Grade ${calculatedGrade})`,
-  }).catch((err) => console.warn(err));
-
   return {
-    status: 'success',
+    status: 'error',
     action: 'UPDATE_MARKS',
-    message: `Marks for ${payload.courseCode} (${payload.marks}/100 - Grade ${payload.grade}) updated & synced to Google Sheets`,
+    data: result.data,
+    message: 'Could not reach Google Sheets — queued locally for retry.',
   };
 }
 
@@ -1331,6 +1370,7 @@ export async function postBatchAllotEvaluator(
     submissionDate?: string;
     submissionMode?: string;
     allowInsert?: boolean;
+    includeMarks?: boolean;
   }>
 ): Promise<ApiResponse> {
   const preparedAssignments: any[] = [];
@@ -1399,6 +1439,7 @@ export async function postBatchAllotEvaluator(
       submissionMode: a.submissionMode || 'In-Person (Desk)',
       // Strict opt-in for inserting new rows: prevents accidental ghost duplicates on updates/resyncs
       allowInsert: a.allowInsert === true,
+      includeMarks: a.includeMarks === true,
     });
   });
 
@@ -2490,17 +2531,21 @@ function doPost(e) {
             }
 
             if (action === "UPDATE_MARKS") {
-              setIfChanged(marksCol, item.marks !== undefined && item.marks !== null && item.marks !== "" ? item.marks : "");
-              setIfChanged(gradeCol, item.grade || "");
-              setIfChanged(statusCol, item.isLocked ? "Marks Locked" : "Evaluated");
+              var hasMarkVal = item.marks !== undefined && item.marks !== null && String(item.marks).trim() !== "";
+              setIfChanged(marksCol, hasMarkVal ? item.marks : "");
+              setIfChanged(gradeCol, hasMarkVal ? (item.grade || "") : "—");
+              var currentEvalVal = evalCol > 0 ? String(targetRow[evalCol - 1] || "").trim() : "";
+              var fallbackStatus = (currentEvalVal && currentEvalVal.toLowerCase() !== "unallotted") ? "Allotted" : "Pending Allotment";
+              setIfChanged(statusCol, item.isLocked ? "Marks Locked" : (hasMarkVal ? "Evaluated" : fallbackStatus));
               setIfChanged(lockCol, item.isLocked ? "YES" : "NO");
             } else {
               var allotDisplay = evalVal || (evalCodeVal ? ("Evaluator (" + evalCodeVal + ")") : "Unallotted");
               setIfChanged(evalCol, allotDisplay);
               if (evalCodeCol > 0) setIfChanged(evalCodeCol, evalCodeVal || "");
-              if (item.marks !== undefined && item.marks !== null && item.marks !== "") {
-                setIfChanged(marksCol, item.marks);
-                if (item.grade) setIfChanged(gradeCol, item.grade);
+              var itemHasMark = item.marks !== undefined && item.marks !== null && String(item.marks).trim() !== "";
+              if (itemHasMark || item.includeMarks === true) {
+                setIfChanged(marksCol, itemHasMark ? item.marks : "");
+                if (item.grade !== undefined) setIfChanged(gradeCol, itemHasMark ? item.grade : "—");
                 if (item.isLocked !== undefined) setIfChanged(lockCol, item.isLocked ? "YES" : "NO");
               }
               var nextStatus = item.status || (evalVal && evalVal !== "Unallotted" ? "Allotted" : "Pending Allotment");
